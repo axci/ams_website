@@ -70,6 +70,7 @@ def build_objects(rows):
                     continue
                 lines.append({
                     "is_expense": is_expense,
+                    "code": _text(line.get("code"), 32),
                     "product": _text(line.get("product"), 255),
                     "quantity": _dec(line.get("quantity")),
                     "price": _dec(line.get("price")),

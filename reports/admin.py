@@ -140,7 +140,7 @@ class ReceiptLineInline(admin.TabularInline):
     model = ReceiptLine
     extra = 0
     can_delete = False
-    fields = ("is_expense", "product", "quantity", "price", "line_sum")
+    fields = ("is_expense", "code", "product", "quantity", "price", "line_sum")
     readonly_fields = fields
     ordering = ("is_expense", "id")
 
@@ -157,14 +157,16 @@ class ReceiptAdmin(admin.ModelAdmin):
     list_display = ("date", "number", "operation_type", "organization",
                     "counterparty", "warehouse", "amount", "lines_count")
     list_filter = ("operation_type", "organization", "warehouse", "date")
-    search_fields = ("number", "counterparty", "organization", "warehouse")
+    search_fields = ("number", "counterparty", "organization", "warehouse", "lines__code")
     ordering = ("-date", "-number")
     inlines = [ReceiptLineInline]
     readonly_fields = ("number", "date", "operation_type", "organization",
                        "counterparty", "warehouse", "amount", "synced_at")
 
     def get_queryset(self, request):
-        return super().get_queryset(request).annotate(_lines=Count("lines"))
+        # distinct=True: the lines__code search joins `lines`, which would
+        # otherwise multiply this count.
+        return super().get_queryset(request).annotate(_lines=Count("lines", distinct=True))
 
     @admin.display(description="строк", ordering="_lines")
     def lines_count(self, obj):
@@ -182,7 +184,7 @@ class AddExpenseLineInline(admin.TabularInline):
     extra = 0
     can_delete = False
     fields = ("is_expense", "receipt_doc", "receipt_number", "receipt_date",
-              "product", "quantity", "line_sum")
+              "code", "product", "quantity", "line_sum")
     readonly_fields = fields
     ordering = ("is_expense", "id")
 
@@ -201,7 +203,7 @@ class AddExpenseAdmin(admin.ModelAdmin):
                     "amount", "lines_count")
     list_filter = ("organization", "counterparty", "date")
     search_fields = ("number", "counterparty", "organization",
-                     "lines__receipt_doc", "lines__receipt_number")
+                     "lines__receipt_doc", "lines__receipt_number", "lines__code")
     ordering = ("-date", "-number")
     inlines = [AddExpenseLineInline]
     readonly_fields = ("number", "date", "organization", "counterparty",

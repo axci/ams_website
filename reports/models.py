@@ -146,6 +146,11 @@ class ReceiptLine(models.Model):
         "доп. расход", default=False,
         help_text="Строка дополнительных расходов (напр. доставка), а не товар.",
     )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара между "
+        "поступлениями и доп. расходами (для расчёта себестоимости).",
+    )
     product = models.CharField("номенклатура", max_length=255, blank=True, default="")
     quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
     price = models.DecimalField("цена", max_digits=15, decimal_places=2, default=0)
@@ -226,6 +231,11 @@ class AddExpenseLine(models.Model):
         "из «документ-поступление» для связи с поступлением товаров.",
     )
     receipt_date = models.DateField("дата поступления", null=True, blank=True)
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара между "
+        "поступлениями и доп. расходами (для расчёта себестоимости).",
+    )
     product = models.CharField("номенклатура", max_length=255, blank=True, default="")
     quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
     line_sum = models.DecimalField("сумма", max_digits=15, decimal_places=2, default=0)

@@ -111,6 +111,7 @@ def build_objects(rows):
                     "receipt_doc": receipt_doc,
                     "receipt_number": receipt_number,
                     "receipt_date": receipt_date,
+                    "code": _text(line.get("code"), 32),
                     "product": _text(line.get("product"), 255),
                     "quantity": _dec(line.get("quantity")),
                     "line_sum": _dec(line.get("sum")),
