@@ -158,6 +158,16 @@ STOCKOUT_1C = {
     "TIMEOUT": int(os.environ.get("STOCKOUT_1C_TIMEOUT", "120") or "120"),
 }
 
+# Warehouse movements (sync_transfer): «Перемещение» between warehouses and
+# «Списание на расходы» write-offs. Same 1С / ERP creds. (~13 MB feed → larger
+# default timeout.)
+TRANSFER_1C = {
+    "URL": os.environ.get("TRANSFER_1C_URL", ""),
+    "USER": os.environ.get("TRANSFER_1C_USER", "") or os.environ.get("ERP_USER", ""),
+    "PASSWORD": os.environ.get("TRANSFER_1C_PASSWORD", "") or os.environ.get("ERP_PASSWORD", ""),
+    "TIMEOUT": int(os.environ.get("TRANSFER_1C_TIMEOUT", "180") or "180"),
+}
+
 # Email order import — the `import_email_orders` command polls this IMAP mailbox
 # and, per source profile, turns client order spreadsheets into pending Orders
 # (see orders/email_import.py). Client-specific config (folders, senders, maps)

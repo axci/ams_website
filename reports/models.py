@@ -330,3 +330,73 @@ class StockAdjustmentLine(models.Model):
 
     def __str__(self):
         return f"{self.product}: {self.quantity} × {self.price} = {self.line_sum}"
+
+
+class Transfer(models.Model):
+    """A stock movement from 1С, loaded by ``sync_transfer``. Two ``operationType``s
+    share the feed: «Перемещение» (goods moved ``warehouse_from`` → ``warehouse_to``,
+    inventory-neutral) and «Списание на расходы» (a write-off to expenses — goods
+    leave inventory; ``warehouse_to`` is meaningless there and its cost must be
+    computed from the product's landed cost by ``code``, like a stock write-off).
+
+    Items carry only code/product/quantity — the feed has no price/sum, so there
+    is no value column; any cost is computed in the report. ``(number, date)`` is
+    unique in the feed but ``number`` alone is not, so the sync does a full refresh.
+    """
+
+    TRANSFER = "Перемещение"
+    WRITEOFF = "Списание на расходы"
+
+    operation_type = models.CharField(
+        "вид операции", max_length=64, blank=True, default="", db_index=True,
+        help_text="«Перемещение» (между складами) или «Списание на расходы».",
+    )
+    number = models.CharField("номер", max_length=32, db_index=True)
+    date = models.DateField("дата", db_index=True)
+    comment = models.TextField("комментарий", blank=True, default="")
+    organization = models.CharField("организация", max_length=128, blank=True, default="")
+    warehouse_from = models.CharField("склад-отправитель", max_length=128, blank=True, default="")
+    warehouse_to = models.CharField(
+        "склад-получатель", max_length=128, blank=True, default="",
+        help_text="Для «Списание на расходы» не имеет смысла.",
+    )
+    synced_at = models.DateTimeField("обновлено синхронизацией", auto_now=True)
+
+    class Meta:
+        verbose_name = "перемещение / списание на расходы"
+        verbose_name_plural = "Перемещения и списание на расходы"
+        ordering = ["-date", "-number"]
+        indexes = [models.Index(fields=["operation_type", "date"])]
+
+    def __str__(self):
+        return f"{self.operation_type} {self.number} от {self.date}"
+
+    @property
+    def is_writeoff(self):
+        """True for «Списание на расходы» — a write-off whose cost we compute."""
+        return self.operation_type == self.WRITEOFF
+
+
+class TransferLine(models.Model):
+    """One goods line of a :class:`Transfer` (code/product/quantity). No value in
+    the feed; ``code`` ties the item to [[Receipt]] / [[AddExpense]] so a
+    «Списание на расходы» can be costed in the report."""
+
+    document = models.ForeignKey(
+        Transfer, on_delete=models.CASCADE, related_name="lines", verbose_name="документ",
+    )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара между "
+        "поступлениями и доп. расходами (для расчёта себестоимости).",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+
+    class Meta:
+        verbose_name = "строка перемещения"
+        verbose_name_plural = "строки перемещения"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.product}: {self.quantity}"
