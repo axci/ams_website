@@ -249,3 +249,84 @@ class AddExpenseLine(models.Model):
     def __str__(self):
         kind = "расход" if self.is_expense else "товар"
         return f"{self.product} ({kind}): {self.line_sum}"
+
+
+class StockAdjustment(models.Model):
+    """An inventory-count adjustment from 1С, loaded by ``sync_stock`` — goods
+    posted in («Оприходование», ``direction=in``) or written off («Списание»,
+    ``direction=out``) as a result of a stock count. Both feeds (stockin /
+    stockout) share one shape and land in this one table, split by ``direction``.
+
+    The cost relevance (profit report): surplus postings add inventory at a
+    value; write-offs remove it (losses). The feed gives no document total, so
+    ``amount`` is the sum of the line sums. For write-offs the feed's price/sum
+    are **not** stored (the sync zeroes them) — the cost of written-off goods is
+    computed from the product's landed cost by ``code`` in the report — so a
+    write-off's ``amount`` is always 0. ``(number, date)`` is unique in a feed
+    but ``number`` alone is not, so — like the other 1С mirrors — the sync does a
+    full refresh with no unique constraint.
+    """
+
+    INFLOW = "in"
+    OUTFLOW = "out"
+    DIRECTION_CHOICES = [(INFLOW, "Оприходование"), (OUTFLOW, "Списание")]
+
+    direction = models.CharField(
+        "вид", max_length=8, choices=DIRECTION_CHOICES, db_index=True,
+        help_text="«Оприходование» (приход по инвентаризации) или «Списание».",
+    )
+    number = models.CharField("номер", max_length=32, db_index=True)
+    date = models.DateField("дата", db_index=True)
+    comment = models.TextField("комментарий", blank=True, default="")
+    organization = models.CharField("организация", max_length=128, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    amount = models.DecimalField(
+        "сумма", max_digits=15, decimal_places=2, default=0,
+        help_text="Сумма строк документа (в фиде нет итога). У списания всегда 0 — "
+        "стоимость списания рассчитывается по себестоимости в отчёте.",
+    )
+    synced_at = models.DateTimeField("обновлено синхронизацией", auto_now=True)
+
+    class Meta:
+        verbose_name = "движение по инвентаризации"
+        verbose_name_plural = "Оприходование и списание (инвентаризация)"
+        ordering = ["-date", "-number"]
+        indexes = [models.Index(fields=["direction", "date"])]
+
+    def __str__(self):
+        return f"{self.get_direction_display()} {self.number} от {self.date}: {self.amount}"
+
+    @property
+    def is_inflow(self):
+        return self.direction == self.INFLOW
+
+
+class StockAdjustmentLine(models.Model):
+    """One goods line of a :class:`StockAdjustment` (code/product/quantity/price/
+    sum). All lines are goods — these feeds have no expense lines. For write-offs
+    (``direction=out``) ``price`` and ``line_sum`` are always 0 (the feed values
+    are ignored; the write-off cost is computed from the product's landed cost by
+    ``code`` in the report). ``code`` ties the item to [[Receipt]] / [[AddExpense]]
+    for that costing."""
+
+    document = models.ForeignKey(
+        StockAdjustment, on_delete=models.CASCADE, related_name="lines",
+        verbose_name="документ",
+    )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара между "
+        "поступлениями и доп. расходами (для расчёта себестоимости).",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    price = models.DecimalField("цена", max_digits=15, decimal_places=2, default=0)
+    line_sum = models.DecimalField("сумма", max_digits=15, decimal_places=2, default=0)
+
+    class Meta:
+        verbose_name = "строка инвентаризации"
+        verbose_name_plural = "строки инвентаризации"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.product}: {self.quantity} × {self.price} = {self.line_sum}"

@@ -143,6 +143,21 @@ ADDEXPENSES_1C = {
     "TIMEOUT": int(os.environ.get("ADDEXPENSES_1C_TIMEOUT", "120") or "120"),
 }
 
+# Inventory-count adjustments (sync_stock): goods posted in (stockin /
+# «Оприходование») and written off (stockout / «Списание»). Same 1С / ERP creds.
+STOCKIN_1C = {
+    "URL": os.environ.get("STOCKIN_1C_URL", ""),
+    "USER": os.environ.get("STOCKIN_1C_USER", "") or os.environ.get("ERP_USER", ""),
+    "PASSWORD": os.environ.get("STOCKIN_1C_PASSWORD", "") or os.environ.get("ERP_PASSWORD", ""),
+    "TIMEOUT": int(os.environ.get("STOCKIN_1C_TIMEOUT", "120") or "120"),
+}
+STOCKOUT_1C = {
+    "URL": os.environ.get("STOCKOUT_1C_URL", ""),
+    "USER": os.environ.get("STOCKOUT_1C_USER", "") or os.environ.get("ERP_USER", ""),
+    "PASSWORD": os.environ.get("STOCKOUT_1C_PASSWORD", "") or os.environ.get("ERP_PASSWORD", ""),
+    "TIMEOUT": int(os.environ.get("STOCKOUT_1C_TIMEOUT", "120") or "120"),
+}
+
 # Email order import — the `import_email_orders` command polls this IMAP mailbox
 # and, per source profile, turns client order spreadsheets into pending Orders
 # (see orders/email_import.py). Client-specific config (folders, senders, maps)

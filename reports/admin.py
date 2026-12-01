@@ -17,6 +17,8 @@ from .models import (
     CashflowDocument,
     Receipt,
     ReceiptLine,
+    StockAdjustment,
+    StockAdjustmentLine,
 )
 
 # «Поступление» — money in; everything else counts as money out.
@@ -217,6 +219,53 @@ class AddExpenseAdmin(admin.ModelAdmin):
     @admin.display(description="строк", ordering="_lines")
     def lines_count(self, obj):
         return obj._lines
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class StockAdjustmentLineInline(admin.TabularInline):
+    model = StockAdjustmentLine
+    extra = 0
+    can_delete = False
+    fields = ("code", "product", "quantity", "price", "line_sum")
+    readonly_fields = fields
+    ordering = ("id",)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(StockAdjustment)
+class StockAdjustmentAdmin(admin.ModelAdmin):
+    """Inventory-count adjustments synced from 1С — «Оприходование» (in) and
+    «Списание» (out). Read-only: the `sync_stock` command owns the rows."""
+
+    date_hierarchy = "date"
+    list_display = ("date", "number", "direction", "warehouse", "organization",
+                    "amount", "lines_count", "short_comment")
+    list_filter = ("direction", "warehouse", "organization", "date")
+    search_fields = ("number", "comment", "lines__code", "lines__product")
+    ordering = ("-date", "-number")
+    inlines = [StockAdjustmentLineInline]
+    readonly_fields = ("direction", "number", "date", "comment",
+                       "organization", "warehouse", "amount", "synced_at")
+
+    def get_queryset(self, request):
+        # distinct=True: the lines__code / lines__product search joins `lines`.
+        return super().get_queryset(request).annotate(_lines=Count("lines", distinct=True))
+
+    @admin.display(description="строк", ordering="_lines")
+    def lines_count(self, obj):
+        return obj._lines
+
+    @admin.display(description="комментарий")
+    def short_comment(self, obj):
+        c = obj.comment or ""
+        return (c[:60] + "…") if len(c) > 60 else c
 
     def has_add_permission(self, request):
         return False
