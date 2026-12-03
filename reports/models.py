@@ -400,3 +400,114 @@ class TransferLine(models.Model):
 
     def __str__(self):
         return f"{self.product}: {self.quantity}"
+
+
+class ReceiptCorrection(models.Model):
+    """A «Корректировка поступления» from 1С (loaded by ``sync_receiptcorr``) —
+    adjusts the quantity/value of an earlier document. The corrected document is
+    named by a 1С presentation string in ``corrected_doc``; it is parsed into
+    ``corrected_type`` + ``corrected_number`` + ``corrected_date``. When
+    ``corrected_type`` is «Приходная накладная» it is a goods receipt, joined to
+    [[Receipt]] on (corrected_number, corrected_date) for the profit report (other
+    corrected types — доп. расходы, or another correction — are stored but are not
+    a receipt link).
+
+    Lines (``ReceiptCorrectionLine``) carry both the new and the before-change
+    quantity/sum; the correction's effect is the delta (usually a decrease — e.g.
+    goods returned as defective). ``amount`` is the new total, ``amount_delta`` the
+    net change. Items are split into goods and service lines by ``is_expense``.
+    ``(number, date)`` is unique in the feed but ``number`` alone is not → full
+    refresh, no unique constraint.
+    """
+
+    CORRECTED_RECEIPT = "Приходная накладная"
+
+    operation_type = models.CharField(
+        "вид операции", max_length=64, blank=True, default="", db_index=True,
+        help_text="Напр. «Корректировка по согласованию сторон».",
+    )
+    number = models.CharField("номер", max_length=32, db_index=True)
+    date = models.DateField("дата", db_index=True)
+    counterparty = models.CharField("контрагент", max_length=255, blank=True, default="")
+    comment = models.TextField("комментарий", blank=True, default="")
+    organization = models.CharField("организация", max_length=128, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    corrected_doc = models.CharField(
+        "исправляемый документ", max_length=255, blank=True, default="",
+        help_text="Представление исправляемого документа из 1С (как в поле correctedDoc).",
+    )
+    corrected_type = models.CharField(
+        "вид исправляемого документа", max_length=128, blank=True, default="", db_index=True,
+        help_text="«Приходная накладная», «Дополнительные расходы» или «Корректировка поступления».",
+    )
+    corrected_number = models.CharField(
+        "номер исправляемого документа", max_length=32, blank=True, default="",
+        help_text="Номер исправляемого документа (напр. «00НФ-005855»), для связи с поступлением.",
+    )
+    corrected_date = models.DateField("дата исправляемого документа", null=True, blank=True)
+    amount = models.DecimalField(
+        "сумма (после)", max_digits=15, decimal_places=2, default=0,
+        help_text="Сумма строк после корректировки.",
+    )
+    amount_delta = models.DecimalField(
+        "изменение суммы", max_digits=15, decimal_places=2, default=0,
+        help_text="Итоговое изменение суммы (после − до); обычно отрицательное.",
+    )
+    synced_at = models.DateTimeField("обновлено синхронизацией", auto_now=True)
+
+    class Meta:
+        verbose_name = "корректировка поступления"
+        verbose_name_plural = "Корректировки поступлений"
+        ordering = ["-date", "-number"]
+        indexes = [models.Index(fields=["corrected_number", "corrected_date"])]
+
+    def __str__(self):
+        return f"{self.number} от {self.date} → {self.corrected_doc}"
+
+    @property
+    def corrects_receipt(self):
+        """True when the corrected document is a goods receipt (Приходная накладная)."""
+        return self.corrected_type == self.CORRECTED_RECEIPT
+
+
+class ReceiptCorrectionLine(models.Model):
+    """One line of a :class:`ReceiptCorrection` — a goods line (``is_expense=False``)
+    or a service/expense line (``is_expense=True``). Stores the value both after
+    (``quantity``/``line_sum``) and before (``quantity_before``/``sum_before``) the
+    correction; ``code`` ties the item to [[Receipt]] / [[AddExpense]] for costing."""
+
+    document = models.ForeignKey(
+        ReceiptCorrection, on_delete=models.CASCADE, related_name="lines",
+        verbose_name="корректировка",
+    )
+    is_expense = models.BooleanField(
+        "доп. расход", default=False,
+        help_text="Строка дополнительных расходов/услуг, а не товар.",
+    )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара между "
+        "поступлениями и доп. расходами (для расчёта себестоимости).",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    quantity = models.DecimalField("количество (после)", max_digits=15, decimal_places=3, default=0)
+    quantity_before = models.DecimalField("количество (до)", max_digits=15, decimal_places=3, default=0)
+    line_sum = models.DecimalField("сумма (после)", max_digits=15, decimal_places=2, default=0)
+    sum_before = models.DecimalField("сумма (до)", max_digits=15, decimal_places=2, default=0)
+
+    class Meta:
+        verbose_name = "строка корректировки"
+        verbose_name_plural = "строки корректировки"
+        ordering = ["id"]
+
+    @property
+    def quantity_delta(self):
+        return self.quantity - self.quantity_before
+
+    @property
+    def sum_delta(self):
+        return self.line_sum - self.sum_before
+
+    def __str__(self):
+        return f"{self.product}: {self.quantity_before} → {self.quantity}"

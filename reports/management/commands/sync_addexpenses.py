@@ -14,11 +14,9 @@ documents (only ``(number, date)`` is unique) and there is no stable id, so the
 sync does a full refresh (delete + bulk_create) rather than upserting.
 """
 import json
-import re
 import urllib.error
 import urllib.request
 from base64 import b64encode
-from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
@@ -27,14 +25,9 @@ from django.db import transaction
 from django.utils.dateparse import parse_date
 
 from reports.models import AddExpense, AddExpenseLine
-
-# «Приходная накладная 5886 (вх. УТ-3532) от 26.11.2026» → short number + date.
-# The short number is the receipt's number without the «00НФ-» prefix and leading
-# zeros; 1С zero-pads it to 6 digits (verified against the full receipts feed —
-# 810/811 refs match «00НФ-»+zfill(6)+date; the lone miss is «(не проведён)»).
-_RECEIPT_PREFIX = "00НФ-"
-_RECEIPT_PAD = 6
-_RECEIPT_DOC_RE = re.compile(r"(\d+)\s*(?:\([^)]*\))?\s*от\s+(\d{2})\.(\d{2})\.(\d{4})")
+# parse_receipt_doc: «Приходная накладная 5886 … от 26.11.2026» → ("00НФ-005886",
+# date). Shared with sync_receiptcorr; see reports/receipt_ref.py.
+from reports.receipt_ref import parse_receipt_doc
 
 
 def _text(value, limit=None):
@@ -49,27 +42,6 @@ def _dec(value):
         return Decimal(str(value))
     except (InvalidOperation, ValueError):
         return Decimal("0")
-
-
-def parse_receipt_doc(text):
-    """«Приходная накладная 5886 (вх. УТ-3532) от 26.11.2026»
-    → ("00НФ-005886", date(2026, 11, 26)). ("", None) when it can't be parsed.
-
-    Reconstructs the receipt number so a goods line can be joined to
-    :class:`Receipt` on (number, date) — both tables full-refresh independently,
-    so the link is kept as stored values, not a FK.
-    """
-    if not text:
-        return "", None
-    m = _RECEIPT_DOC_RE.search(text)
-    if not m:
-        return "", None
-    num, dd, mm, yyyy = m.groups()
-    try:
-        d = date(int(yyyy), int(mm), int(dd))
-    except ValueError:
-        d = None
-    return _RECEIPT_PREFIX + num.zfill(_RECEIPT_PAD), d
 
 
 def build_objects(rows):

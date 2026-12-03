@@ -168,6 +168,15 @@ TRANSFER_1C = {
     "TIMEOUT": int(os.environ.get("TRANSFER_1C_TIMEOUT", "180") or "180"),
 }
 
+# Receipt corrections (sync_receiptcorr): «Корректировка поступления» — adjusts an
+# earlier receipt's quantity/value. Same 1С / ERP creds.
+RECEIPTCORR_1C = {
+    "URL": os.environ.get("RECEIPTCORR_1C_URL", ""),
+    "USER": os.environ.get("RECEIPTCORR_1C_USER", "") or os.environ.get("ERP_USER", ""),
+    "PASSWORD": os.environ.get("RECEIPTCORR_1C_PASSWORD", "") or os.environ.get("ERP_PASSWORD", ""),
+    "TIMEOUT": int(os.environ.get("RECEIPTCORR_1C_TIMEOUT", "120") or "120"),
+}
+
 # Email order import — the `import_email_orders` command polls this IMAP mailbox
 # and, per source profile, turns client order spreadsheets into pending Orders
 # (see orders/email_import.py). Client-specific config (folders, senders, maps)

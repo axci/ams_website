@@ -16,6 +16,8 @@ from .models import (
     CashflowArticleMapping,
     CashflowDocument,
     Receipt,
+    ReceiptCorrection,
+    ReceiptCorrectionLine,
     ReceiptLine,
     StockAdjustment,
     StockAdjustmentLine,
@@ -305,6 +307,58 @@ class TransferAdmin(admin.ModelAdmin):
 
     def get_queryset(self, request):
         # distinct=True: the lines__code / lines__product search joins `lines`.
+        return super().get_queryset(request).annotate(_lines=Count("lines", distinct=True))
+
+    @admin.display(description="строк", ordering="_lines")
+    def lines_count(self, obj):
+        return obj._lines
+
+    @admin.display(description="комментарий")
+    def short_comment(self, obj):
+        c = obj.comment or ""
+        return (c[:60] + "…") if len(c) > 60 else c
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class ReceiptCorrectionLineInline(admin.TabularInline):
+    model = ReceiptCorrectionLine
+    extra = 0
+    can_delete = False
+    fields = ("is_expense", "code", "product", "warehouse",
+              "quantity_before", "quantity", "sum_before", "line_sum")
+    readonly_fields = fields
+    ordering = ("is_expense", "id")
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(ReceiptCorrection)
+class ReceiptCorrectionAdmin(admin.ModelAdmin):
+    """«Корректировка поступления» synced from 1С. Read-only: the
+    `sync_receiptcorr` command owns the rows."""
+
+    date_hierarchy = "date"
+    list_display = ("date", "number", "operation_type", "counterparty",
+                    "corrected_type", "corrected_number", "amount_delta",
+                    "lines_count", "short_comment")
+    list_filter = ("corrected_type", "operation_type", "organization", "date")
+    search_fields = ("number", "counterparty", "comment", "corrected_doc",
+                     "corrected_number", "lines__code", "lines__product")
+    ordering = ("-date", "-number")
+    inlines = [ReceiptCorrectionLineInline]
+    readonly_fields = ("operation_type", "number", "date", "counterparty", "comment",
+                       "organization", "warehouse", "corrected_doc", "corrected_type",
+                       "corrected_number", "corrected_date", "amount", "amount_delta",
+                       "synced_at")
+
+    def get_queryset(self, request):
+        # distinct=True: the lines__* search joins `lines`.
         return super().get_queryset(request).annotate(_lines=Count("lines", distinct=True))
 
     @admin.display(description="строк", ordering="_lines")
