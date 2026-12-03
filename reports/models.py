@@ -511,3 +511,230 @@ class ReceiptCorrectionLine(models.Model):
 
     def __str__(self):
         return f"{self.product}: {self.quantity_before} → {self.quantity}"
+
+
+class Sale(models.Model):
+    """A sales document from 1С (loaded by ``sync_sales``) — the revenue side of
+    the profit report. ``operation_type`` distinguishes a direct sale
+    («Продажа покупателю») from a consignment hand-off («Передача на комиссию» —
+    goods sent to a commission agent such as OZON, NOT yet final-sale revenue) and
+    a commission buyout («Выкуп комиссионером»); WHICH types count as revenue is a
+    report decision, so all are stored. Lines carry code/quantity/sum (revenue) by
+    warehouse. This is a large feed (~196k docs / ~700k lines), so ``sync_sales``
+    can refresh just a date window. ``(number, date)`` is unique but ``number``
+    alone is not → full/windowed refresh, no unique constraint.
+    """
+
+    SALE = "Продажа покупателю"
+    COMMISSION = "Передача на комиссию"
+    BUYOUT = "Выкуп комиссионером"
+
+    number = models.CharField("номер", max_length=32, db_index=True)
+    date = models.DateField("дата", db_index=True)
+    operation_type = models.CharField(
+        "вид операции", max_length=32, blank=True, default="", db_index=True,
+        help_text="«Продажа покупателю», «Передача на комиссию», «Выкуп комиссионером» и т.п.",
+    )
+    price_type = models.CharField(
+        "тип цены", max_length=64, blank=True, default="", db_index=True,
+        help_text="Вид цены из 1С (напр. «крупный ОПТ», «OZON», «Газпром»).",
+    )
+    counterparty = models.CharField("контрагент", max_length=255, blank=True, default="")
+    consignee = models.CharField("грузополучатель", max_length=255, blank=True, default="")
+    comment = models.TextField("комментарий", blank=True, default="")
+    organization = models.CharField("организация", max_length=128, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    amount = models.DecimalField(
+        "сумма", max_digits=15, decimal_places=2, default=0,
+        help_text="Сумма строк документа (выручка).",
+    )
+    synced_at = models.DateTimeField("обновлено синхронизацией", auto_now=True)
+
+    class Meta:
+        verbose_name = "продажа"
+        verbose_name_plural = "Продажи (выручка)"
+        ordering = ["-date", "-number"]
+        indexes = [
+            models.Index(fields=["operation_type", "date"]),
+            models.Index(fields=["price_type"]),
+        ]
+
+    def __str__(self):
+        return f"{self.number} от {self.date}: {self.amount}"
+
+    @property
+    def is_sale(self):
+        """True for a direct «Продажа покупателю» (the obvious revenue type)."""
+        return self.operation_type == self.SALE
+
+
+class SaleLine(models.Model):
+    """One line of a :class:`Sale`: code/product/quantity/sum (revenue) at a
+    warehouse. ``code`` ties the item to the cost side ([[Receipt]] etc.) so the
+    profit report can match revenue to COGS per product."""
+
+    document = models.ForeignKey(
+        Sale, on_delete=models.CASCADE, related_name="lines", verbose_name="продажа",
+    )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара с себестоимостью.",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    line_sum = models.DecimalField("сумма", max_digits=15, decimal_places=2, default=0)
+
+    class Meta:
+        verbose_name = "строка продажи"
+        verbose_name_plural = "строки продажи"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.product}: {self.quantity} = {self.line_sum}"
+
+
+class OpeningBalance(models.Model):
+    """«Ввод начальных остатков» from 1С (loaded by ``sync_openingbalance``) — the
+    initial product stock at the data start. Dated 2024-10-31 (the day before the
+    receipts/sales history begins), it seeds the **opening FIFO lots** of the profit
+    report so early sales are costed from real opening stock instead of being flagged
+    as shortfall. One document per organization; the stock lives on the lines.
+
+    Each :class:`OpeningBalanceLine` carries a quantity and its total value (``line_sum``)
+    by ``code`` and warehouse — there is no unit price, so a lot's unit cost is
+    ``line_sum / quantity`` (as with receipts). ``(number, date)`` is unique but
+    ``number`` alone is not → full refresh, no unique constraint.
+    """
+
+    number = models.CharField("номер", max_length=32, db_index=True)
+    date = models.DateField("дата", db_index=True)
+    business_operation = models.CharField(
+        "хозяйственная операция", max_length=128, blank=True, default="",
+        help_text="«Ввод начальных остатков».",
+    )
+    organization = models.CharField("организация", max_length=128, blank=True, default="")
+    amount = models.DecimalField(
+        "сумма (стоимость остатков)", max_digits=18, decimal_places=2, default=0,
+        help_text="Итоговая стоимость начальных остатков документа (= сумма строк).",
+    )
+    synced_at = models.DateTimeField("обновлено синхронизацией", auto_now=True)
+
+    class Meta:
+        verbose_name = "ввод начальных остатков"
+        verbose_name_plural = "Начальные остатки (ввод)"
+        ordering = ["-date", "-number"]
+        indexes = [models.Index(fields=["date"])]
+
+    def __str__(self):
+        return f"{self.number} от {self.date}: {self.amount}"
+
+
+class OpeningBalanceLine(models.Model):
+    """One line of an :class:`OpeningBalance`: opening stock of a product by
+    warehouse — ``quantity`` at a total value ``line_sum`` (unit cost =
+    ``line_sum / quantity``). ``code`` ties the item to the cost/revenue feeds so it
+    becomes the earliest FIFO lot for that product."""
+
+    document = models.ForeignKey(
+        OpeningBalance, on_delete=models.CASCADE, related_name="lines",
+        verbose_name="документ",
+    )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара с себестоимостью.",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    line_sum = models.DecimalField(
+        "сумма (стоимость)", max_digits=18, decimal_places=2, default=0,
+        help_text="Стоимость остатка (итого по строке); себестоимость единицы = сумма / количество.",
+    )
+
+    class Meta:
+        verbose_name = "строка начальных остатков"
+        verbose_name_plural = "строки начальных остатков"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.product}: {self.quantity} = {self.line_sum}"
+
+
+class ProfitEntry(models.Model):
+    """One costed sale line — the materialized profit report, produced by the
+    ``compute_cogs`` command (the FIFO engine in :mod:`reports.costing`).
+
+    Denormalized on purpose (no FK): every dimension the report groups by — product
+    (``code``/``product``), customer (``counterparty``), month (from ``sale_date``),
+    organization, warehouse — lives on the row, so the admin report and the xlsx
+    export are a single fast ``GROUP BY`` with no joins. The whole table is rebuilt
+    on each ``compute_cogs`` run (delete-all + bulk_create), like the 1С mirrors
+    full-refresh.
+
+    Scope / caveats:
+
+    * Only direct sales «Продажа покупателю» are costed here; commission/OZON flows
+      («Передача на комиссию», «Выкуп комиссионером») are excluded — revenue for
+      those comes from a separate OZON report.
+    * ``cogs`` is the FIFO landed cost of ``costed_qty`` only. When ``shortfall_qty``
+      > 0 the product ran out of FIFO lots (stock received before the opening-balance
+      start), so ``cogs`` is understated and ``profit`` overstated for those units —
+      this goes to zero once the initial-stock feed is loaded.
+    """
+
+    sale_number = models.CharField("номер продажи", max_length=32, db_index=True)
+    sale_date = models.DateField("дата продажи", db_index=True)
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С.",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    counterparty = models.CharField(
+        "контрагент (покупатель)", max_length=255, blank=True, default="", db_index=True,
+    )
+    organization = models.CharField(
+        "организация", max_length=128, blank=True, default="", db_index=True,
+    )
+    warehouse = models.CharField(
+        "склад", max_length=128, blank=True, default="", db_index=True,
+    )
+    price_type = models.CharField("тип цены", max_length=64, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    revenue = models.DecimalField(
+        "выручка", max_digits=15, decimal_places=2, default=0,
+        help_text="Сумма строки продажи (из 1С).",
+    )
+    cogs = models.DecimalField(
+        "себестоимость (FIFO)", max_digits=15, decimal_places=2, default=0,
+        help_text="Себестоимость проданного по FIFO (с учётом доставки и корректировок). "
+        "Относится только к «списанному» количеству (costed_qty).",
+    )
+    costed_qty = models.DecimalField(
+        "количество с себестоимостью", max_digits=15, decimal_places=3, default=0,
+        help_text="Количество, для которого нашлась партия (FIFO).",
+    )
+    shortfall_qty = models.DecimalField(
+        "количество без себестоимости", max_digits=15, decimal_places=3, default=0,
+        help_text="Количество без партии FIFO (товар поступил до начального остатка). "
+        "Пока > 0 — себестоимость и прибыль по этим единицам занижены/завышены.",
+    )
+    profit = models.DecimalField(
+        "прибыль", max_digits=15, decimal_places=2, default=0,
+        help_text="Выручка − себестоимость (FIFO). Завышена на строках с shortfall_qty > 0.",
+    )
+    computed_at = models.DateTimeField("рассчитано", db_index=True)
+
+    class Meta:
+        verbose_name = "строка прибыли"
+        verbose_name_plural = "Прибыль (отчёт, FIFO)"
+        ordering = ["-sale_date", "sale_number", "id"]
+        indexes = [
+            models.Index(fields=["sale_date", "code"]),
+            models.Index(fields=["counterparty", "sale_date"]),
+            models.Index(fields=["organization", "sale_date"]),
+            models.Index(fields=["warehouse", "sale_date"]),
+        ]
+
+    def __str__(self):
+        return f"{self.sale_number} {self.code}: {self.revenue} − {self.cogs} = {self.profit}"

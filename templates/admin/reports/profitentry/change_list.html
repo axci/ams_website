@@ -1,0 +1,16 @@
+{% extends "admin/change_list.html" %}
+
+{% block result_list %}
+  {% if profit_totals %}
+  <div class="module" style="margin-bottom:1em; padding:10px 14px; line-height:1.8;">
+    <strong>Итого по фильтру</strong> — строк: {{ profit_totals.count }}
+    &nbsp;·&nbsp; Выручка: <strong style="color:#2e7d32;">{{ profit_totals.revenue|floatformat:2 }}</strong>
+    &nbsp;·&nbsp; Себестоимость: <strong style="color:#c62828;">{{ profit_totals.cogs|floatformat:2 }}</strong>
+    &nbsp;·&nbsp; Прибыль: <strong>{{ profit_totals.profit|floatformat:2 }}</strong>
+    {% if profit_totals.shortfall %}
+    &nbsp;·&nbsp; <span style="color:#c62828;">без себест.: {{ profit_totals.shortfall|floatformat:3 }} ед.</span>
+    {% endif %}
+  </div>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

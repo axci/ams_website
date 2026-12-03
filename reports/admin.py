@@ -15,10 +15,15 @@ from .models import (
     AddExpenseLine,
     CashflowArticleMapping,
     CashflowDocument,
+    OpeningBalance,
+    OpeningBalanceLine,
+    ProfitEntry,
     Receipt,
     ReceiptCorrection,
     ReceiptCorrectionLine,
     ReceiptLine,
+    Sale,
+    SaleLine,
     StockAdjustment,
     StockAdjustmentLine,
     Transfer,
@@ -369,6 +374,149 @@ class ReceiptCorrectionAdmin(admin.ModelAdmin):
     def short_comment(self, obj):
         c = obj.comment or ""
         return (c[:60] + "…") if len(c) > 60 else c
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class SaleLineInline(admin.TabularInline):
+    model = SaleLine
+    extra = 0
+    can_delete = False
+    fields = ("code", "product", "warehouse", "quantity", "line_sum")
+    readonly_fields = fields
+    ordering = ("id",)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(Sale)
+class SaleAdmin(admin.ModelAdmin):
+    """Sales synced from 1С — the revenue side of the profit report. Read-only:
+    the `sync_sales` command owns the rows. Large table, so the exact total count
+    on the changelist is skipped."""
+
+    date_hierarchy = "date"
+    list_display = ("date", "number", "operation_type", "price_type",
+                    "counterparty", "amount", "lines_count")
+    list_filter = ("operation_type", "price_type", "organization", "warehouse")
+    search_fields = ("number", "counterparty", "consignee", "comment",
+                     "lines__code", "lines__product")
+    ordering = ("-date", "-number")
+    inlines = [SaleLineInline]
+    readonly_fields = ("number", "date", "operation_type", "price_type", "counterparty",
+                       "consignee", "comment", "organization", "warehouse", "amount", "synced_at")
+    show_full_result_count = False
+
+    def get_queryset(self, request):
+        # distinct=True: the lines__code / lines__product search joins `lines`.
+        return super().get_queryset(request).annotate(_lines=Count("lines", distinct=True))
+
+    @admin.display(description="строк", ordering="_lines")
+    def lines_count(self, obj):
+        return obj._lines
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class OpeningBalanceLineInline(admin.TabularInline):
+    model = OpeningBalanceLine
+    extra = 0
+    can_delete = False
+    fields = ("code", "product", "warehouse", "quantity", "line_sum")
+    readonly_fields = fields
+    ordering = ("id",)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OpeningBalance)
+class OpeningBalanceAdmin(admin.ModelAdmin):
+    """Opening balances «Ввод начальных остатков» synced from 1С — the initial
+    stock that seeds the FIFO opening lots of the profit report. Read-only: the
+    `sync_openingbalance` command owns the rows (full refresh)."""
+
+    date_hierarchy = "date"
+    list_display = ("date", "number", "organization", "business_operation",
+                    "amount", "lines_count")
+    list_filter = ("organization", "date")
+    search_fields = ("number", "organization", "lines__code", "lines__product")
+    ordering = ("-date", "-number")
+    inlines = [OpeningBalanceLineInline]
+    readonly_fields = ("number", "date", "business_operation", "organization",
+                       "amount", "synced_at")
+
+    def get_queryset(self, request):
+        # distinct=True: the lines__code / lines__product search joins `lines`.
+        return super().get_queryset(request).annotate(_lines=Count("lines", distinct=True))
+
+    @admin.display(description="строк", ordering="_lines")
+    def lines_count(self, obj):
+        return obj._lines
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+def _profit_totals(qs):
+    """Выручка / Себестоимость / Прибыль (+ строки, shortfall) for a queryset."""
+    agg = qs.aggregate(
+        revenue=Sum("revenue"), cogs=Sum("cogs"), profit=Sum("profit"),
+        shortfall=Sum("shortfall_qty"),
+    )
+    return {
+        "revenue": agg["revenue"] or 0,
+        "cogs": agg["cogs"] or 0,
+        "profit": agg["profit"] or 0,
+        "shortfall": agg["shortfall"] or 0,
+        "count": qs.count(),
+    }
+
+
+@admin.register(ProfitEntry)
+class ProfitEntryAdmin(admin.ModelAdmin):
+    """Materialized FIFO profit report (one costed sale line per row), rebuilt by
+    the `compute_cogs` command. Read-only — nothing here is hand-editable. The
+    changelist is the quick report: filter / drill down by date, product, customer,
+    organization or warehouse and read the Выручка / Себестоимость / Прибыль totals
+    at the top. Rows with «без себест.» > 0 lack FIFO cost for part of the line
+    (stock predating the opening balance), so their profit is overstated until the
+    initial-stock feed is loaded.
+    """
+
+    change_list_template = "admin/reports/profitentry/change_list.html"
+    date_hierarchy = "sale_date"
+    list_display = ("sale_date", "sale_number", "code", "product", "counterparty",
+                    "organization", "warehouse", "quantity", "revenue", "cogs",
+                    "profit", "shortfall_qty")
+    list_filter = ("organization", "warehouse", "price_type", "sale_date")
+    search_fields = ("sale_number", "code", "product", "counterparty")
+    ordering = ("-sale_date", "sale_number")
+    readonly_fields = ("sale_number", "sale_date", "code", "product", "counterparty",
+                       "organization", "warehouse", "price_type", "quantity", "revenue",
+                       "cogs", "costed_qty", "shortfall_qty", "profit", "computed_at")
+    show_full_result_count = False
+
+    def changelist_view(self, request, extra_context=None):
+        response = super().changelist_view(request, extra_context)
+        try:
+            qs = response.context_data["cl"].queryset
+        except (AttributeError, KeyError):
+            return response  # e.g. a redirect from an invalid filter
+        response.context_data["profit_totals"] = _profit_totals(qs)
+        return response
 
     def has_add_permission(self, request):
         return False
