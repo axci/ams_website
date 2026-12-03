@@ -60,10 +60,32 @@
       {% endfor %}
     </select>
     <br>
+    <label for="id_product">Товар (код или название):</label>
+    <input type="text" name="product" id="id_product" value="{{ filters.product }}"
+           placeholder="напр. 016621 или часть названия" size="34">
+    <br>
     <input type="submit" value="Сформировать" class="default">
     <button type="submit" name="format" value="xlsx">Скачать в Excel</button>
   </fieldset>
 </form>
+
+{% if filters.product %}
+<div class="module" style="margin:1em 0; padding:10px 14px; line-height:1.8;">
+  {% if detail_single %}
+    <a class="button" href="?format=product_xlsx&amp;code={{ detail_single|urlencode }}">⤓ Детализация себестоимости по товару (Excel)</a>
+    <span class="pf-note" style="margin-left:10px;">все документы по товару <strong>{{ detail_single }}</strong> с расчётом FIFO — для проверки себестоимости.</span>
+  {% elif detail_codes %}
+    <strong>Под запрос подходит несколько товаров.</strong> Выберите товар для детализации себестоимости (FIFO):
+    <ul style="margin:.4em 0 0 1.2em;">
+      {% for c, p in detail_codes %}
+        <li><a href="?format=product_xlsx&amp;code={{ c|urlencode }}">⤓ {{ c }}{% if p %} — {{ p }}{% endif %}</a></li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <span class="pf-note">По запросу «{{ filters.product }}» товары в отчёте не найдены.</span>
+  {% endif %}
+</div>
+{% endif %}
 
 <div class="module" style="margin:1em 0; padding:10px 14px; line-height:1.8;">
   <strong>Итого</strong> — строк продаж: {{ totals.lines }}
@@ -94,6 +116,7 @@
         <th class="num">Кол-во</th>
         <th class="num">Без себест.</th>
         <th class="num">Строк</th>
+        {% if meta.group_by == "code" %}<th class="num">Себест.</th>{% endif %}
       </tr>
     </thead>
     <tbody>
@@ -107,6 +130,9 @@
         <td class="num">{{ row.quantity_disp }}</td>
         <td class="num {% if row.shortfall %}pf-neg{% endif %}">{{ row.shortfall_disp }}</td>
         <td class="num">{{ row.lines }}</td>
+        {% if meta.group_by == "code" %}
+          <td class="num">{% if row.code %}<a href="?format=product_xlsx&amp;code={{ row.code|urlencode }}" title="Детализация себестоимости (FIFO) по товару">⤓</a>{% endif %}</td>
+        {% endif %}
       </tr>
       {% endfor %}
     </tbody>
@@ -120,6 +146,7 @@
         <td class="num">{{ totals.quantity_disp }}</td>
         <td class="num {% if totals.shortfall %}pf-neg{% endif %}">{{ totals.shortfall_disp }}</td>
         <td class="num">{{ totals.lines }}</td>
+        {% if meta.group_by == "code" %}<td></td>{% endif %}
       </tr>
     </tfoot>
   </table>

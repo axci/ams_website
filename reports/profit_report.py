@@ -11,7 +11,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO
 
 import openpyxl
-from django.db.models import Count, Max, Sum
+from django.db.models import Count, Max, Q, Sum
 from django.db.models.functions import TruncMonth
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -52,6 +52,10 @@ def _filtered_qs(filters):
         qs = qs.filter(sale_date__gte=filters["date_from"])
     if filters.get("date_to"):
         qs = qs.filter(sale_date__lte=filters["date_to"])
+    if filters.get("product"):
+        # One product: an exact номенклатуры code, or a product-name substring.
+        p = filters["product"]
+        qs = qs.filter(Q(code=p) | Q(product__icontains=p))
     for field in FILTER_FIELDS:
         if filters.get(field):
             qs = qs.filter(**{field: filters[field]})
@@ -131,6 +135,7 @@ def build_profit_rows(group_by, filters, limit=HTML_ROW_LIMIT):
         margin = _margin(profit, revenue)
         rows.append({
             "label": _row_label(group_by, r[key], r),
+            "code": (r[key] or "") if group_by == "code" else "",
             "revenue": revenue, "cogs": cogs, "profit": profit,
             "quantity": r["quantity"] or Decimal(0),
             "shortfall": r["shortfall"] or Decimal(0),
@@ -221,6 +226,8 @@ def build_profit_xlsx(group_by, filters):
     bits = []
     if filters.get("date_from") or filters.get("date_to"):
         bits.append(f"период {filters.get('date_from') or '…'} — {filters.get('date_to') or '…'}")
+    if filters.get("product"):
+        bits.append(f"товар: {filters['product']}")
     for field, name in (("organization", "организация"), ("warehouse", "склад"), ("price_type", "тип цены")):
         if filters.get(field):
             bits.append(f"{name}: {filters[field]}")

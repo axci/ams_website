@@ -1,7 +1,9 @@
+import re
+
 from django.contrib import admin
 from django.db.models import Count, Sum
 from django.http import HttpResponse
-from django.shortcuts import render
+from django.shortcuts import redirect, render
 from django.urls import path
 from django.utils import timezone
 
@@ -19,6 +21,7 @@ from .profit_report import (
     normalize_group_by,
 )
 from .profit_report import parse_date as parse_report_date
+from .product_ledger import build_product_ledger_xlsx, resolve_codes
 from .models import (
     AddExpense,
     AddExpenseLine,
@@ -531,14 +534,31 @@ class ProfitEntryAdmin(admin.ModelAdmin):
     def report_view(self, request):
         """Grouped profit report (revenue / COGS / profit), on-screen or .xlsx.
         Group by product·code / customer / month / organization / warehouse, with
-        optional date-range / organization / warehouse / price-type filters."""
+        optional date-range / organization / warehouse / price-type / product
+        filters. ``?format=product_xlsx&code=…`` instead streams the detailed
+        cost-audit workbook for one product (all its documents, FIFO breakdown)."""
+        xlsx_ct = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+        # Per-product cost-audit download — one product, every document behind its COGS.
+        if request.GET.get("format") == "product_xlsx":
+            code = (request.GET.get("code") or "").strip()
+            if not code:
+                return redirect("admin:reports_profit_report")
+            data = build_product_ledger_xlsx(code)
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", code).strip("_") or "product"
+            response = HttpResponse(data, content_type=xlsx_ct)
+            response["Content-Disposition"] = f'attachment; filename="cost_{safe}.xlsx"'
+            return response
+
         group_by = normalize_group_by(request.GET.get("group_by") or "code")
+        product = (request.GET.get("product") or "").strip()
         filters = {
             "date_from": parse_report_date(request.GET.get("date_from")),
             "date_to": parse_report_date(request.GET.get("date_to")),
             "organization": (request.GET.get("organization") or "").strip(),
             "warehouse": (request.GET.get("warehouse") or "").strip(),
             "price_type": (request.GET.get("price_type") or "").strip(),
+            "product": product,
         }
 
         if request.GET.get("format") == "xlsx":
@@ -549,14 +569,14 @@ class ProfitEntryAdmin(admin.ModelAdmin):
             if filters["date_to"]:
                 parts.append(f"to-{filters['date_to']}")
             fname = "profit_" + "_".join(parts) + ".xlsx"
-            response = HttpResponse(
-                data,
-                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
+            response = HttpResponse(data, content_type=xlsx_ct)
             response["Content-Disposition"] = f'attachment; filename="{fname}"'
             return response
 
         rows, totals, meta = build_profit_rows(group_by, filters)
+        # When a product is specified, offer the detailed cost-audit download; a
+        # name may resolve to several codes (shown so the user can pick one).
+        detail_codes = resolve_codes(product) if product else []
         context = {
             **self.admin_site.each_context(request),
             "title": "Отчёт прибыли (FIFO)",
@@ -570,7 +590,10 @@ class ProfitEntryAdmin(admin.ModelAdmin):
                 "organization": filters["organization"],
                 "warehouse": filters["warehouse"],
                 "price_type": filters["price_type"],
+                "product": product,
             },
+            "detail_codes": detail_codes,
+            "detail_single": detail_codes[0][0] if len(detail_codes) == 1 else "",
             "rows": rows,
             "totals": totals,
             "meta": meta,

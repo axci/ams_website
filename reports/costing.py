@@ -85,6 +85,7 @@ class Lot:
     rank: int
     qty: Decimal
     cost: Decimal
+    ref: str = ""  # source-document label, for the per-product cost-audit trace
 
     @property
     def unit_cost(self):
@@ -103,6 +104,7 @@ class Draw:
     qty: Decimal
     is_sale: bool
     uid: int = -1
+    ref: str = ""  # source-document label, for the per-product cost-audit trace
 
 
 @dataclass
@@ -131,12 +133,62 @@ class FifoStats:
     leftover_cost: Decimal = Decimal("0.00")
 
 
-def run_fifo(lots, draws):
+@dataclass
+class TraceConsume:
+    """One FIFO lot a draw drew from (for the per-product cost-audit report)."""
+
+    lot_ref: str
+    lot_date: _date
+    qty: Decimal
+    unit_cost: Decimal
+    cost: Decimal
+
+
+@dataclass
+class TraceEvent:
+    """One movement in the per-product cost-audit trace, in (date, phase, rank)
+    order. ``bal_qty`` / ``bal_cost`` are the acting code's remaining stock right
+    after this event (meaningful when the trace covers a single code)."""
+
+    kind: str  # "in" | "out"
+    date: _date
+    rank: int
+    code: str
+    ref: str
+    qty_in: Decimal = Decimal("0")
+    cost_in: Decimal = Decimal("0")
+    unit_in: Decimal = Decimal("0")
+    qty_out: Decimal = Decimal("0")
+    is_sale: bool = False
+    uid: int = -1
+    cogs: Decimal = Decimal("0.00")
+    shortfall: Decimal = Decimal("0")
+    consumed: list = field(default_factory=list)  # list[TraceConsume]
+    bal_qty: Decimal = Decimal("0")
+    bal_cost: Decimal = Decimal("0.00")
+
+
+def _queue_balance(q):
+    """Remaining (qty, value) of a per-code FIFO queue of ``[qty, unit_cost, …]``."""
+    if not q:
+        return Decimal("0"), Decimal("0.00")
+    qty = sum((item[0] for item in q), Decimal("0"))
+    cost = sum((item[0] * item[1] for item in q), Decimal("0"))
+    return qty, cost.quantize(CENTS, ROUND_HALF_UP)
+
+
+def run_fifo(lots, draws, trace=None):
     """Replay ``lots`` (inbound) and ``draws`` (outbound) per code in date order.
 
     Returns ``(results, stats)`` where ``results`` maps each sale draw's ``uid``
     to a :class:`CostResult`, and ``stats`` is a :class:`FifoStats` summary.
     Inputs are not mutated.
+
+    If ``trace`` is a list, a :class:`TraceEvent` is appended for every movement
+    (in processing order), recording the lots each draw consumed and the acting
+    code's running balance — this powers the per-product cost-audit report.
+    Passing no ``trace`` (the default) leaves the behaviour and return value
+    exactly as the costing path uses them.
     """
     # One ordered event stream: phase 0 = inbound (applied first on a given day),
     # phase 1 = outbound. Sort is total and deterministic via (date, phase, rank).
@@ -144,25 +196,40 @@ def run_fifo(lots, draws):
     events += [(dr.date, 1, dr.rank, dr) for dr in draws]
     events.sort(key=lambda e: (e[0], e[1], e[2]))
 
-    queues = {}  # code -> deque of [qty_remaining, unit_cost]
+    queues = {}  # code -> deque of [qty_remaining, unit_cost, ref, date]
     results = {}
     stats = FifoStats(lots=len(lots))
 
-    for _d, phase, _rank, obj in events:
+    for _d, phase, rank, obj in events:
         if phase == 0:  # inbound lot
             if obj.qty > 0:
-                queues.setdefault(obj.code, deque()).append([obj.qty, obj.unit_cost])
+                queues.setdefault(obj.code, deque()).append(
+                    [obj.qty, obj.unit_cost, obj.ref, obj.date]
+                )
+            if trace is not None:
+                bq, bc = _queue_balance(queues.get(obj.code))
+                trace.append(TraceEvent(
+                    kind="in", date=obj.date, rank=rank, code=obj.code, ref=obj.ref,
+                    qty_in=obj.qty, cost_in=obj.cost, unit_in=obj.unit_cost,
+                    bal_qty=bq, bal_cost=bc,
+                ))
             continue
         # outbound draw — consume FIFO
         need = obj.qty
         cost = Decimal("0")
         costed = Decimal("0")
+        consumed = []
         q = queues.get(obj.code)
         while need > 0 and q:
             front = q[0]
             take = front[0] if front[0] < need else need
             cost += take * front[1]
             costed += take
+            if trace is not None:
+                consumed.append(TraceConsume(
+                    lot_ref=front[2], lot_date=front[3], qty=take, unit_cost=front[1],
+                    cost=(take * front[1]).quantize(CENTS, ROUND_HALF_UP),
+                ))
             front[0] -= take
             need -= take
             if front[0] <= 0:
@@ -178,11 +245,18 @@ def run_fifo(lots, draws):
             stats.writeoff_moves += 1
             stats.writeoff_cost += cost
             stats.writeoff_shortfall_qty += shortfall
+        if trace is not None:
+            bq, bc = _queue_balance(queues.get(obj.code))
+            trace.append(TraceEvent(
+                kind="out", date=obj.date, rank=rank, code=obj.code, ref=obj.ref,
+                qty_out=obj.qty, is_sale=obj.is_sale, uid=obj.uid, cogs=cost,
+                shortfall=shortfall, consumed=consumed, bal_qty=bq, bal_cost=bc,
+            ))
 
     stats.codes = len(queues)
     for q in queues.values():
-        for qty_remaining, unit_cost in q:
-            stats.leftover_qty += qty_remaining
-            stats.leftover_cost += (qty_remaining * unit_cost)
+        for item in q:
+            stats.leftover_qty += item[0]
+            stats.leftover_cost += (item[0] * item[1])
     stats.leftover_cost = stats.leftover_cost.quantize(CENTS, ROUND_HALF_UP)
     return results, stats

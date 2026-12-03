@@ -1,0 +1,335 @@
+"""Shared assembly of FIFO inbound lots and outbound draws from the synced 1С
+mirrors.
+
+Both the ``compute_cogs`` command (which costs the whole dataset) and the
+per-product cost-audit report (one ``code``) build their lots and draws here, so
+the detailed report reconciles with the profit report to the kopeck — there is a
+single source of truth for how a receipt's landed cost is put together and how
+every movement is ordered.
+
+The builders return *annotated* records rather than bare :class:`reports.costing`
+``Lot`` / ``Draw`` objects, so the audit report can show how a receipt lot's cost
+breaks down (base goods value + the receipt's own expense lines + «Дополнительные
+расходы» freight ± receipt-correction delta) and label each movement by its source
+document. ``compute_cogs`` collapses the records to ``Lot`` / ``Draw``; the ledger
+keeps the annotations. Pass ``code`` to restrict the work (and the output) to a
+single product; leave it ``None`` for the full dataset.
+
+See :mod:`reports.costing` for the FIFO replay and [[profit-report]] for the
+costing decisions.
+"""
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import date as _date
+from decimal import Decimal
+
+from .costing import allocate
+from .models import (
+    AddExpense,
+    AddExpenseLine,
+    OpeningBalanceLine,
+    Receipt,
+    ReceiptCorrection,
+    ReceiptCorrectionLine,
+    ReceiptLine,
+    Sale,
+    SaleLine,
+    StockAdjustment,
+    StockAdjustmentLine,
+    Transfer,
+    TransferLine,
+)
+
+# Receipt operation types that add inventory we cost. «Возврат от комиссионера» is
+# intentionally excluded (a commission/OZON flow — a separate report), matching the
+# exclusion of «Передача на комиссию» / «Выкуп комиссионером» on the sales side.
+PURCHASE = "Поступление от поставщика"
+RETURN_FROM_CUSTOMER = "Возврат от покупателя"
+INBOUND_RECEIPT_TYPES = (PURCHASE, RETURN_FROM_CUSTOMER)
+
+# Inbound / outbound source kinds (also drive the audit report's labels).
+OPENING = "opening"
+RECEIPT = "receipt"
+STOCKIN = "stockin"
+SALE = "sale"
+STOCKOUT = "stockout"
+WRITEOFF = "writeoff"
+
+CHUNK = 5000
+
+
+def _dec(value):
+    if isinstance(value, Decimal):
+        return value
+    if value in (None, ""):
+        return Decimal("0")
+    return Decimal(str(value))
+
+
+@dataclass
+class InboundRecord:
+    """One inbound lot (opening balance, receipt-per-code, or inventory surplus).
+    ``cost`` is the final landed cost for ``qty``; the remaining fields break that
+    cost down for the audit report (zero for opening balances and surplus)."""
+
+    sortkey: tuple
+    code: str
+    date: _date
+    number: str
+    source: str
+    qty: Decimal
+    cost: Decimal
+    base: Decimal = Decimal("0")          # Σ goods line value (receipts)
+    internal_exp: Decimal = Decimal("0")  # receipt's own expense lines, allocated
+    freight: Decimal = Decimal("0")       # «Дополнительные расходы», allocated
+    corr_qty: Decimal = Decimal("0")      # receipt-correction quantity delta
+    corr_sum: Decimal = Decimal("0")      # receipt-correction value delta
+    counterparty: str = ""
+    operation_type: str = ""
+
+
+@dataclass
+class OutboundRecord:
+    """One outbound movement: a direct sale (``is_sale``) or a write-off."""
+
+    sortkey: tuple
+    code: str
+    date: _date
+    number: str
+    source: str
+    qty: Decimal
+    is_sale: bool
+    product: str = ""
+    counterparty: str = ""
+    organization: str = ""
+    warehouse: str = ""
+    price_type: str = ""
+    revenue: Decimal = Decimal("0")
+
+
+# ---- freight & corrections (whole-table maps, optionally scoped to one code) ----
+
+def addexpense_freight(code=None):
+    """``{(receipt_number, receipt_date, code): freight}`` — each «Дополнительные
+    расходы» document's total distributed over its goods lines by value. Also
+    returns the freight that could not be tied to a receipt (orphan). With ``code``
+    only documents that touch that product are processed (the allocation still uses
+    every goods line of those documents, so the per-code share is unchanged)."""
+    doc_ids = None
+    if code:
+        doc_ids = set(
+            AddExpenseLine.objects.filter(is_expense=False, code=code)
+            .values_list("document_id", flat=True)
+        )
+
+    amount_qs = AddExpense.objects.values("id", "amount")
+    if doc_ids is not None:
+        amount_qs = amount_qs.filter(id__in=doc_ids)
+    amounts = {r["id"]: _dec(r["amount"]) for r in amount_qs}
+
+    goods = defaultdict(list)
+    line_qs = AddExpenseLine.objects.filter(is_expense=False).values(
+        "document_id", "receipt_number", "receipt_date", "code", "line_sum",
+    )
+    if doc_ids is not None:
+        line_qs = line_qs.filter(document_id__in=doc_ids)
+    for row in line_qs.iterator(chunk_size=CHUNK):
+        goods[row["document_id"]].append(row)
+
+    freight = defaultdict(lambda: Decimal("0"))
+    orphan = Decimal("0")
+    for doc_id, rows in goods.items():
+        total = amounts.get(doc_id, Decimal("0"))
+        if total == 0:
+            continue
+        allocs = allocate(total, [_dec(r["line_sum"]) for r in rows])
+        for row, part in zip(rows, allocs):
+            if row["receipt_number"]:
+                freight[(row["receipt_number"], row["receipt_date"], row["code"])] += part
+            else:
+                orphan += part
+    return freight, orphan
+
+
+def correction_deltas(code=None):
+    """``{(receipt_number, receipt_date, code): [qty_delta, sum_delta]}`` for
+    corrections of goods receipts (folded into the receipt lot)."""
+    corr = defaultdict(lambda: [Decimal("0"), Decimal("0")])
+    qs = ReceiptCorrectionLine.objects.filter(
+        is_expense=False,
+        document__corrected_type=ReceiptCorrection.CORRECTED_RECEIPT,
+    )
+    if code:
+        qs = qs.filter(code=code)
+    qs = qs.values(
+        "document__corrected_number", "document__corrected_date", "code",
+        "quantity", "quantity_before", "line_sum", "sum_before",
+    )
+    for row in qs.iterator(chunk_size=CHUNK):
+        key = (row["document__corrected_number"], row["document__corrected_date"], row["code"])
+        corr[key][0] += _dec(row["quantity"]) - _dec(row["quantity_before"])
+        corr[key][1] += _dec(row["line_sum"]) - _dec(row["sum_before"])
+    return corr
+
+
+# ---- inbound lots ----------------------------------------------------------
+
+def assemble_inbound(freight, corr, code=None):
+    """Return inbound :class:`InboundRecord`s sorted into FIFO order (consumers
+    assign the ``rank`` as the index). ``code`` restricts to one product."""
+    records = []
+
+    # Opening balances «Ввод начальных остатков» — the earliest lots (sort src -1 so
+    # they precede same-day receipts). Aggregated to one lot per code across all
+    # warehouses/orgs (company-wide FIFO); value taken as-is.
+    ob_qs = OpeningBalanceLine.objects.values("document__date", "code", "quantity", "line_sum")
+    if code:
+        ob_qs = ob_qs.filter(code=code)
+    opening = {}  # code -> [earliest_date, qty, value]
+    for row in ob_qs.iterator(chunk_size=CHUNK):
+        rec = opening.get(row["code"])
+        d = row["document__date"]
+        if rec is None:
+            opening[row["code"]] = [d, _dec(row["quantity"]), _dec(row["line_sum"])]
+        else:
+            if d < rec[0]:
+                rec[0] = d
+            rec[1] += _dec(row["quantity"])
+            rec[2] += _dec(row["line_sum"])
+    for c, (d, qty, value) in opening.items():
+        if qty > 0:
+            records.append(InboundRecord(
+                sortkey=(d, -1, "", c), code=c, date=d, number="", source=OPENING,
+                qty=qty, cost=value, base=value,
+            ))
+
+    # Receipts: landed cost = goods value + the receipt's own expense lines (spread
+    # by value) + addexpense freight ± correction delta, aggregated per code.
+    receipts = Receipt.objects.filter(operation_type__in=INBOUND_RECEIPT_TYPES)
+    if code:
+        receipts = receipts.filter(lines__code=code).distinct()
+    rc_ids = list(receipts.values_list("id", flat=True))
+
+    rc_lines = defaultdict(list)
+    for row in ReceiptLine.objects.filter(receipt_id__in=rc_ids).values(
+        "receipt_id", "is_expense", "code", "quantity", "line_sum",
+    ).iterator(chunk_size=CHUNK):
+        rc_lines[row["receipt_id"]].append(row)
+
+    for rc in Receipt.objects.filter(id__in=rc_ids).values(
+        "id", "number", "date", "counterparty", "operation_type",
+    ).iterator(chunk_size=CHUNK):
+        lines = rc_lines.get(rc["id"])
+        if not lines:
+            continue
+        goods = [l for l in lines if not l["is_expense"]]
+        if not goods:
+            continue
+        exp_total = sum((_dec(l["line_sum"]) for l in lines if l["is_expense"]), Decimal("0"))
+        internal = allocate(exp_total, [_dec(g["line_sum"]) for g in goods])
+        qty_by_code = defaultdict(lambda: Decimal("0"))
+        base_by_code = defaultdict(lambda: Decimal("0"))
+        int_by_code = defaultdict(lambda: Decimal("0"))
+        for g, extra in zip(goods, internal):
+            qty_by_code[g["code"]] += _dec(g["quantity"])
+            base_by_code[g["code"]] += _dec(g["line_sum"])
+            int_by_code[g["code"]] += extra
+        for c in list(qty_by_code):
+            if code and c != code:
+                continue
+            key = (rc["number"], rc["date"], c)
+            fr = freight.get(key, Decimal("0"))
+            cq = cs = Decimal("0")
+            if key in corr:
+                cq, cs = corr[key]
+            qty = qty_by_code[c] + cq
+            if qty <= 0:
+                continue
+            cost = base_by_code[c] + int_by_code[c] + fr + cs
+            records.append(InboundRecord(
+                sortkey=(rc["date"], 0, rc["number"], c), code=c, date=rc["date"],
+                number=rc["number"], source=RECEIPT, qty=qty, cost=cost,
+                base=base_by_code[c], internal_exp=int_by_code[c], freight=fr,
+                corr_qty=cq, corr_sum=cs, counterparty=rc["counterparty"],
+                operation_type=rc["operation_type"],
+            ))
+
+    # Inventory-count surplus («Оприходование») at its line value.
+    si_qs = StockAdjustmentLine.objects.filter(document__direction=StockAdjustment.INFLOW)
+    if code:
+        si_qs = si_qs.filter(code=code)
+    for row in si_qs.values(
+        "document__number", "document__date", "code", "quantity", "line_sum",
+    ).iterator(chunk_size=CHUNK):
+        qty = _dec(row["quantity"])
+        if qty > 0:
+            records.append(InboundRecord(
+                sortkey=(row["document__date"], 1, row["document__number"], row["code"]),
+                code=row["code"], date=row["document__date"], number=row["document__number"],
+                source=STOCKIN, qty=qty, cost=_dec(row["line_sum"]), base=_dec(row["line_sum"]),
+            ))
+
+    records.sort(key=lambda r: r.sortkey)
+    return records
+
+
+# ---- outbound draws --------------------------------------------------------
+
+def assemble_outbound(code=None):
+    """Return ``(records, sale_no_code)`` — outbound :class:`OutboundRecord`s sorted
+    into FIFO order (consumers assign the ``rank``), plus a count of sale lines with
+    no product code. ``code`` restricts to one product."""
+    records = []
+    sale_no_code = 0
+
+    sale_qs = SaleLine.objects.filter(document__operation_type=Sale.SALE)
+    if code:
+        sale_qs = sale_qs.filter(code=code)
+    for row in sale_qs.values(
+        "document__number", "document__date", "document__counterparty",
+        "document__organization", "document__warehouse", "document__price_type",
+        "code", "product", "warehouse", "quantity", "line_sum",
+    ).iterator(chunk_size=CHUNK):
+        if not row["code"]:
+            sale_no_code += 1
+        records.append(OutboundRecord(
+            sortkey=(row["document__date"], 0, row["document__number"], row["code"]),
+            code=row["code"], date=row["document__date"], number=row["document__number"],
+            source=SALE, qty=_dec(row["quantity"]), is_sale=True, product=row["product"],
+            counterparty=row["document__counterparty"], organization=row["document__organization"],
+            warehouse=row["warehouse"] or row["document__warehouse"],
+            price_type=row["document__price_type"], revenue=_dec(row["line_sum"]),
+        ))
+
+    # Write-offs: stock «Списание» ...
+    so_qs = StockAdjustmentLine.objects.filter(document__direction=StockAdjustment.OUTFLOW)
+    if code:
+        so_qs = so_qs.filter(code=code)
+    for row in so_qs.values(
+        "document__number", "document__date", "code", "quantity",
+    ).iterator(chunk_size=CHUNK):
+        qty = _dec(row["quantity"])
+        if qty > 0:
+            records.append(OutboundRecord(
+                sortkey=(row["document__date"], 1, row["document__number"], row["code"]),
+                code=row["code"], date=row["document__date"], number=row["document__number"],
+                source=STOCKOUT, qty=qty, is_sale=False,
+            ))
+
+    # ... and «Списание на расходы» (transfer write-off to expenses).
+    wo_qs = TransferLine.objects.filter(document__operation_type=Transfer.WRITEOFF)
+    if code:
+        wo_qs = wo_qs.filter(code=code)
+    for row in wo_qs.values(
+        "document__number", "document__date", "code", "quantity",
+    ).iterator(chunk_size=CHUNK):
+        qty = _dec(row["quantity"])
+        if qty > 0:
+            records.append(OutboundRecord(
+                sortkey=(row["document__date"], 2, row["document__number"], row["code"]),
+                code=row["code"], date=row["document__date"], number=row["document__number"],
+                source=WRITEOFF, qty=qty, is_sale=False,
+            ))
+
+    records.sort(key=lambda r: r.sortkey)
+    return records, sale_no_code
