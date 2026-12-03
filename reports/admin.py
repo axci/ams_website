@@ -10,6 +10,15 @@ from .cashflow_report import (
     build_cashflow_odds_xlsx,
     build_rows,
 )
+from .profit_report import (
+    GROUP_BY,
+    GROUP_BY_ORDER,
+    build_profit_rows,
+    build_profit_xlsx,
+    filter_options,
+    normalize_group_by,
+)
+from .profit_report import parse_date as parse_report_date
 from .models import (
     AddExpense,
     AddExpenseLine,
@@ -508,6 +517,65 @@ class ProfitEntryAdmin(admin.ModelAdmin):
                        "organization", "warehouse", "price_type", "quantity", "revenue",
                        "cogs", "costed_qty", "shortfall_qty", "profit", "computed_at")
     show_full_result_count = False
+
+    def get_urls(self):
+        custom = [
+            path(
+                "report/",
+                self.admin_site.admin_view(self.report_view),
+                name="reports_profit_report",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def report_view(self, request):
+        """Grouped profit report (revenue / COGS / profit), on-screen or .xlsx.
+        Group by product·code / customer / month / organization / warehouse, with
+        optional date-range / organization / warehouse / price-type filters."""
+        group_by = normalize_group_by(request.GET.get("group_by") or "code")
+        filters = {
+            "date_from": parse_report_date(request.GET.get("date_from")),
+            "date_to": parse_report_date(request.GET.get("date_to")),
+            "organization": (request.GET.get("organization") or "").strip(),
+            "warehouse": (request.GET.get("warehouse") or "").strip(),
+            "price_type": (request.GET.get("price_type") or "").strip(),
+        }
+
+        if request.GET.get("format") == "xlsx":
+            data = build_profit_xlsx(group_by, filters)
+            parts = [group_by]
+            if filters["date_from"]:
+                parts.append(f"from-{filters['date_from']}")
+            if filters["date_to"]:
+                parts.append(f"to-{filters['date_to']}")
+            fname = "profit_" + "_".join(parts) + ".xlsx"
+            response = HttpResponse(
+                data,
+                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+            response["Content-Disposition"] = f'attachment; filename="{fname}"'
+            return response
+
+        rows, totals, meta = build_profit_rows(group_by, filters)
+        context = {
+            **self.admin_site.each_context(request),
+            "title": "Отчёт прибыли (FIFO)",
+            "opts": self.model._meta,
+            "group_by": group_by,
+            "group_by_options": [(key, GROUP_BY[key]["label"]) for key in GROUP_BY_ORDER],
+            "filter_options": filter_options(),
+            "filters": {
+                "date_from": request.GET.get("date_from") or "",
+                "date_to": request.GET.get("date_to") or "",
+                "organization": filters["organization"],
+                "warehouse": filters["warehouse"],
+                "price_type": filters["price_type"],
+            },
+            "rows": rows,
+            "totals": totals,
+            "meta": meta,
+        }
+        return render(request, "admin/reports/profitentry/report.html", context)
 
     def changelist_view(self, request, extra_context=None):
         response = super().changelist_view(request, extra_context)

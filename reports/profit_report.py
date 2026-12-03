@@ -1,0 +1,304 @@
+"""Profit report — revenue / COGS / profit aggregated from :class:`reports.models.ProfitEntry`.
+
+``ProfitEntry`` is the per-sale-line result of the FIFO engine (``compute_cogs``).
+This module rolls it up by one chosen dimension — product (code), customer, month,
+organization or warehouse — optionally narrowed by date range / organization /
+warehouse / price type, for the admin report view and its .xlsx export. The shape
+mirrors the [[cashflow-report]] ОДДС (``build_rows`` + ``build_*_xlsx``).
+"""
+import datetime
+from decimal import ROUND_HALF_UP, Decimal
+from io import BytesIO
+
+import openpyxl
+from django.db.models import Count, Max, Sum
+from django.db.models.functions import TruncMonth
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+_MONTHS_RU = ["", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль",
+              "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
+
+CENTS = Decimal("0.01")
+EMPTY_LABEL = "(не указано)"
+
+# On-screen row cap (the .xlsx export is never capped). Grouping by product can
+# produce thousands of rows; totals always reflect the full, uncapped data.
+HTML_ROW_LIMIT = 1000
+
+# group_by key -> {label, field}. "month" is special (TruncMonth of sale_date);
+# "code" also pulls a representative product name for the label.
+GROUP_BY = {
+    "code": {"label": "Товар (код)", "field": "code"},
+    "counterparty": {"label": "Покупатель", "field": "counterparty"},
+    "month": {"label": "Месяц", "field": "sale_date"},
+    "organization": {"label": "Организация", "field": "organization"},
+    "warehouse": {"label": "Склад", "field": "warehouse"},
+}
+GROUP_BY_ORDER = ["code", "counterparty", "month", "organization", "warehouse"]
+
+FILTER_FIELDS = ("organization", "warehouse", "price_type")
+
+
+def normalize_group_by(value):
+    return value if value in GROUP_BY else "code"
+
+
+def _filtered_qs(filters):
+    from .models import ProfitEntry
+
+    qs = ProfitEntry.objects.all()
+    if filters.get("date_from"):
+        qs = qs.filter(sale_date__gte=filters["date_from"])
+    if filters.get("date_to"):
+        qs = qs.filter(sale_date__lte=filters["date_to"])
+    for field in FILTER_FIELDS:
+        if filters.get(field):
+            qs = qs.filter(**{field: filters[field]})
+    return qs
+
+
+def filter_options():
+    """Distinct values for the report's filter dropdowns (organization / warehouse
+    / price type), from the whole table."""
+    from .models import ProfitEntry
+
+    opts = {}
+    for field in FILTER_FIELDS:
+        opts[field] = sorted(
+            v for v in ProfitEntry.objects.values_list(field, flat=True).distinct() if v
+        )
+    return opts
+
+
+def _money(v):
+    v = (v or Decimal(0)).quantize(CENTS, ROUND_HALF_UP)
+    s = f"{v:,.2f}".replace(",", " ")
+    return "0.00" if s == "-0.00" else s
+
+
+def _qty(v):
+    v = v or Decimal(0)
+    return f"{v:,.3f}".replace(",", " ").rstrip("0").rstrip(".")
+
+
+def _pct(ratio):
+    return "" if ratio is None else f"{ratio * 100:.1f}%"
+
+
+def _margin(profit, revenue):
+    return (profit / revenue) if revenue else None
+
+
+def build_profit_rows(group_by, filters, limit=HTML_ROW_LIMIT):
+    """Return ``(rows, totals, meta)`` for the chosen grouping.
+
+    ``rows`` is a list of dicts (label + raw Decimals + display strings), capped at
+    ``limit`` (None = no cap). ``totals`` is the uncapped grand total. ``meta`` notes
+    whether the display was truncated and the full group count.
+    """
+    group_by = normalize_group_by(group_by)
+    conf = GROUP_BY[group_by]
+    qs = _filtered_qs(filters)
+
+    if group_by == "month":
+        grouped = qs.annotate(_g=TruncMonth("sale_date")).values("_g")
+        key = "_g"
+        order = ["_g"]
+    else:
+        grouped = qs.values(conf["field"])
+        key = conf["field"]
+        order = ["-revenue"]
+
+    ann = {
+        "revenue": Sum("revenue"), "cogs": Sum("cogs"), "profit": Sum("profit"),
+        "quantity": Sum("quantity"), "shortfall": Sum("shortfall_qty"),
+        "lines": Count("id"),
+    }
+    if group_by == "code":
+        ann["_product"] = Max("product")
+    grouped = grouped.annotate(**ann).order_by(*order)
+
+    full_count = grouped.count()
+    if limit is not None:
+        grouped = grouped[:limit]
+
+    rows = []
+    for r in grouped:
+        revenue = r["revenue"] or Decimal(0)
+        cogs = r["cogs"] or Decimal(0)
+        profit = r["profit"] or Decimal(0)
+        margin = _margin(profit, revenue)
+        rows.append({
+            "label": _row_label(group_by, r[key], r),
+            "revenue": revenue, "cogs": cogs, "profit": profit,
+            "quantity": r["quantity"] or Decimal(0),
+            "shortfall": r["shortfall"] or Decimal(0),
+            "margin": margin, "lines": r["lines"],
+            "revenue_disp": _money(revenue), "cogs_disp": _money(cogs),
+            "profit_disp": _money(profit), "quantity_disp": _qty(r["quantity"] or Decimal(0)),
+            "shortfall_disp": _qty(r["shortfall"] or Decimal(0)), "margin_disp": _pct(margin),
+        })
+
+    agg = qs.aggregate(
+        revenue=Sum("revenue"), cogs=Sum("cogs"), profit=Sum("profit"),
+        quantity=Sum("quantity"), shortfall=Sum("shortfall_qty"),
+    )
+    t_rev = agg["revenue"] or Decimal(0)
+    t_cogs = agg["cogs"] or Decimal(0)
+    t_profit = agg["profit"] or Decimal(0)
+    t_qty = agg["quantity"] or Decimal(0)
+    t_short = agg["shortfall"] or Decimal(0)
+    t_margin = _margin(t_profit, t_rev)
+    totals = {
+        "revenue": t_rev, "cogs": t_cogs, "profit": t_profit, "quantity": t_qty,
+        "shortfall": t_short, "margin": t_margin, "lines": qs.count(),
+        "revenue_disp": _money(t_rev), "cogs_disp": _money(t_cogs),
+        "profit_disp": _money(t_profit), "quantity_disp": _qty(t_qty),
+        "shortfall_disp": _qty(t_short), "margin_disp": _pct(t_margin),
+    }
+    meta = {
+        "group_by": group_by, "group_label": conf["label"],
+        "full_count": full_count, "shown": len(rows),
+        "truncated": limit is not None and full_count > len(rows),
+    }
+    return rows, totals, meta
+
+
+def _row_label(group_by, value, row):
+    if group_by == "month":
+        if not value:
+            return EMPTY_LABEL
+        return f"{_MONTHS_RU[value.month]} {value.year}"
+    if group_by == "code":
+        code = value or ""
+        product = (row.get("_product") or "").strip()
+        if code and product:
+            return f"{code} — {product}"
+        return code or product or EMPTY_LABEL
+    return (value or "").strip() or EMPTY_LABEL
+
+
+# ---- .xlsx export ----------------------------------------------------------
+
+_HEADER_FILL = PatternFill("solid", fgColor="4472C4")
+_TOTAL_FILL = PatternFill("solid", fgColor="D9E1F2")
+_NUM_FMT = "#,##0.00;-#,##0.00"
+_QTY_FMT = "#,##0.###"
+_PCT_FMT = "0.0%;-0.0%"
+
+# (header, row-key, number-format or None, width)
+_COLUMNS = [
+    ("Выручка", "revenue", _NUM_FMT, 16),
+    ("Себестоимость", "cogs", _NUM_FMT, 16),
+    ("Прибыль", "profit", _NUM_FMT, 16),
+    ("Рентабельность", "margin", _PCT_FMT, 14),
+    ("Количество", "quantity", _QTY_FMT, 13),
+    ("Без себест., кол-во", "shortfall", _QTY_FMT, 16),
+    ("Строк", "lines", "#,##0", 8),
+]
+
+
+def build_profit_xlsx(group_by, filters):
+    """Return the profit report (all rows, uncapped) for the chosen grouping as
+    formatted .xlsx bytes."""
+    group_by = normalize_group_by(group_by)
+    rows, totals, meta = build_profit_rows(group_by, filters, limit=None)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "profit"
+    ws.sheet_view.showGridLines = False
+
+    thin = Side(style="thin", color="BFBFBF")
+    med = Side(style="medium", color="808080")
+    thin_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    total_border = Border(left=thin, right=thin, top=med, bottom=thin)
+    ncols = 1 + len(_COLUMNS)
+
+    # Title + the active filters.
+    ws.cell(row=1, column=1, value=f"Отчёт прибыли (FIFO) — по: {meta['group_label']}").font = Font(bold=True, size=14)
+    bits = []
+    if filters.get("date_from") or filters.get("date_to"):
+        bits.append(f"период {filters.get('date_from') or '…'} — {filters.get('date_to') or '…'}")
+    for field, name in (("organization", "организация"), ("warehouse", "склад"), ("price_type", "тип цены")):
+        if filters.get(field):
+            bits.append(f"{name}: {filters[field]}")
+    ws.cell(row=2, column=1, value="; ".join(bits) if bits else "все данные").font = Font(italic=True, color="666666")
+
+    # Header (row 3).
+    head = ws.cell(row=3, column=1, value=meta["group_label"])
+    head.font = Font(bold=True, color="FFFFFF")
+    head.fill = _HEADER_FILL
+    head.alignment = Alignment(vertical="center")
+    head.border = thin_border
+    for i, (title, _key, _fmt, _w) in enumerate(_COLUMNS, start=2):
+        cell = ws.cell(row=3, column=i, value=title)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = _HEADER_FILL
+        cell.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
+        cell.border = thin_border
+    ws.row_dimensions[3].height = 28
+
+    r = 4
+    for row in rows:
+        lbl = ws.cell(row=r, column=1, value=row["label"])
+        lbl.border = thin_border
+        lbl.alignment = Alignment(vertical="center")
+        for i, (_title, key, fmt, _w) in enumerate(_COLUMNS, start=2):
+            cell = ws.cell(row=r, column=i)
+            cell.border = thin_border
+            cell.alignment = Alignment(horizontal="right", vertical="center")
+            v = row[key]
+            if key == "margin":
+                cell.value = float(v) if v is not None else None
+            elif key == "lines":
+                cell.value = v
+            else:
+                cell.value = float(v)
+            if fmt:
+                cell.number_format = fmt
+        r += 1
+
+    # «Итого» row.
+    tl = ws.cell(row=r, column=1, value="Итого")
+    tl.font = Font(bold=True)
+    tl.fill = _TOTAL_FILL
+    tl.border = total_border
+    for i, (_title, key, fmt, _w) in enumerate(_COLUMNS, start=2):
+        cell = ws.cell(row=r, column=i)
+        cell.border = total_border
+        cell.fill = _TOTAL_FILL
+        cell.font = Font(bold=True)
+        cell.alignment = Alignment(horizontal="right", vertical="center")
+        v = totals[key]
+        if key == "margin":
+            cell.value = float(v) if v is not None else None
+        elif key == "lines":
+            cell.value = v
+        else:
+            cell.value = float(v)
+        if fmt:
+            cell.number_format = fmt
+
+    # Column widths: the group column is wide (product names), the rest fixed.
+    ws.column_dimensions["A"].width = 56 if group_by == "code" else 30
+    for i, (_title, _key, _fmt, width) in enumerate(_COLUMNS, start=2):
+        ws.column_dimensions[get_column_letter(i)].width = width
+    ws.freeze_panes = "B4"
+    if r > 4:
+        ws.auto_filter.ref = f"A3:{get_column_letter(ncols)}{r - 1}"
+
+    stream = BytesIO()
+    wb.save(stream)
+    return stream.getvalue()
+
+
+def parse_date(value):
+    """Lenient YYYY-MM-DD parse for the report's date inputs (None on empty/bad)."""
+    if not value:
+        return None
+    try:
+        return datetime.date.fromisoformat(value.strip())
+    except (ValueError, AttributeError):
+        return None

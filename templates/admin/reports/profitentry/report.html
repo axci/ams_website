@@ -1,0 +1,127 @@
+{% extends "admin/base_site.html" %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+  .pf-report th, .pf-report td { padding: 4px 10px; white-space: nowrap; }
+  .pf-report td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .pf-report td.lbl { text-align: left; white-space: normal; }
+  .pf-report thead th { background: #4472C4; color: #fff; }
+  .pf-report tr.total td { font-weight: 700; border-top: 2px solid #808080; background: #D9E1F2; }
+  .pf-report tbody tr:nth-child(even) td { background: rgba(0,0,0,.025); }
+  .pf-neg { color: #c62828; }
+  .pf-form label { font-weight: 600; }
+  .pf-form select, .pf-form input { margin-right: 14px; }
+  .pf-note { margin: .6em 0; color: #555; }
+</style>
+{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">Главная</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:reports_profitentry_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; Отчёт прибыли
+</div>
+{% endblock %}
+
+{% block content %}
+<form method="get" class="pf-form">
+  <fieldset class="module aligned" style="padding:10px 14px; line-height:2.4;">
+    <label for="id_group_by">Группировка:</label>
+    <select name="group_by" id="id_group_by">
+      {% for key, label in group_by_options %}
+        <option value="{{ key }}" {% if key == group_by %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <label for="id_date_from">Период с:</label>
+    <input type="date" name="date_from" id="id_date_from" value="{{ filters.date_from }}">
+    <label for="id_date_to">по:</label>
+    <input type="date" name="date_to" id="id_date_to" value="{{ filters.date_to }}">
+    <br>
+    <label for="id_org">Организация:</label>
+    <select name="organization" id="id_org">
+      <option value="">— все —</option>
+      {% for v in filter_options.organization %}
+        <option value="{{ v }}" {% if v == filters.organization %}selected{% endif %}>{{ v }}</option>
+      {% endfor %}
+    </select>
+    <label for="id_wh">Склад:</label>
+    <select name="warehouse" id="id_wh">
+      <option value="">— все —</option>
+      {% for v in filter_options.warehouse %}
+        <option value="{{ v }}" {% if v == filters.warehouse %}selected{% endif %}>{{ v }}</option>
+      {% endfor %}
+    </select>
+    <label for="id_pt">Тип цены:</label>
+    <select name="price_type" id="id_pt">
+      <option value="">— все —</option>
+      {% for v in filter_options.price_type %}
+        <option value="{{ v }}" {% if v == filters.price_type %}selected{% endif %}>{{ v }}</option>
+      {% endfor %}
+    </select>
+    <br>
+    <input type="submit" value="Сформировать" class="default">
+    <button type="submit" name="format" value="xlsx">Скачать в Excel</button>
+  </fieldset>
+</form>
+
+<div class="module" style="margin:1em 0; padding:10px 14px; line-height:1.8;">
+  <strong>Итого</strong> — строк продаж: {{ totals.lines }}
+  &nbsp;·&nbsp; Выручка: <strong style="color:#2e7d32;">{{ totals.revenue_disp }}</strong>
+  &nbsp;·&nbsp; Себестоимость: <strong style="color:#c62828;">{{ totals.cogs_disp }}</strong>
+  &nbsp;·&nbsp; Прибыль: <strong {% if totals.profit < 0 %}class="pf-neg"{% endif %}>{{ totals.profit_disp }}</strong>
+  &nbsp;·&nbsp; Рентабельность: <strong>{{ totals.margin_disp|default:"—" }}</strong>
+  {% if totals.shortfall %}
+    &nbsp;·&nbsp; <span class="pf-neg">без себест.: {{ totals.shortfall_disp }} ед. (себестоимость неполная — нет партий FIFO)</span>
+  {% endif %}
+</div>
+
+{% if meta.truncated %}
+  <p class="pf-note">Показаны первые {{ meta.shown }} из {{ meta.full_count }} групп (по убыванию выручки). Итоги посчитаны по всем. Для полного списка — «Скачать в Excel».</p>
+{% else %}
+  <p class="pf-note">Групп: {{ meta.full_count }}.</p>
+{% endif %}
+
+<div class="results" style="margin-top:.4em;">
+  <table class="pf-report">
+    <thead>
+      <tr>
+        <th class="lbl">{{ meta.group_label }}</th>
+        <th class="num">Выручка</th>
+        <th class="num">Себестоимость</th>
+        <th class="num">Прибыль</th>
+        <th class="num">Рентаб.</th>
+        <th class="num">Кол-во</th>
+        <th class="num">Без себест.</th>
+        <th class="num">Строк</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="lbl">{{ row.label }}</td>
+        <td class="num">{{ row.revenue_disp }}</td>
+        <td class="num">{{ row.cogs_disp }}</td>
+        <td class="num {% if row.profit < 0 %}pf-neg{% endif %}">{{ row.profit_disp }}</td>
+        <td class="num {% if row.margin and row.margin < 0 %}pf-neg{% endif %}">{{ row.margin_disp }}</td>
+        <td class="num">{{ row.quantity_disp }}</td>
+        <td class="num {% if row.shortfall %}pf-neg{% endif %}">{{ row.shortfall_disp }}</td>
+        <td class="num">{{ row.lines }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total">
+        <td class="lbl">Итого</td>
+        <td class="num">{{ totals.revenue_disp }}</td>
+        <td class="num">{{ totals.cogs_disp }}</td>
+        <td class="num {% if totals.profit < 0 %}pf-neg{% endif %}">{{ totals.profit_disp }}</td>
+        <td class="num">{{ totals.margin_disp }}</td>
+        <td class="num">{{ totals.quantity_disp }}</td>
+        <td class="num {% if totals.shortfall %}pf-neg{% endif %}">{{ totals.shortfall_disp }}</td>
+        <td class="num">{{ totals.lines }}</td>
+      </tr>
+    </tfoot>
+  </table>
+</div>
+{% endblock %}
