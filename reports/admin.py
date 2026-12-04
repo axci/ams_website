@@ -552,6 +552,7 @@ class ProfitEntryAdmin(admin.ModelAdmin):
 
         group_by = normalize_group_by(request.GET.get("group_by") or "code")
         product = (request.GET.get("product") or "").strip()
+        all_products = bool(request.GET.get("all_products"))
         filters = {
             "date_from": parse_report_date(request.GET.get("date_from")),
             "date_to": parse_report_date(request.GET.get("date_to")),
@@ -561,9 +562,19 @@ class ProfitEntryAdmin(admin.ModelAdmin):
             "product": product,
         }
 
+        # The grouped report is computed only once a product is chosen (fast — the
+        # code column is indexed) or «по всем товарам» is explicitly ticked. So just
+        # opening this page no longer runs the heavy all-products aggregation that
+        # used to make the admin hang.
+        should_run = bool(product) or all_products
+
         if request.GET.get("format") == "xlsx":
+            if not should_run:
+                return redirect("admin:reports_profit_report")
             data = build_profit_xlsx(group_by, filters)
             parts = [group_by]
+            if product:
+                parts.append("product")
             if filters["date_from"]:
                 parts.append(f"from-{filters['date_from']}")
             if filters["date_to"]:
@@ -573,14 +584,19 @@ class ProfitEntryAdmin(admin.ModelAdmin):
             response["Content-Disposition"] = f'attachment; filename="{fname}"'
             return response
 
-        rows, totals, meta = build_profit_rows(group_by, filters)
-        # When a product is specified, offer the detailed cost-audit download; a
-        # name may resolve to several codes (shown so the user can pick one).
-        detail_codes = resolve_codes(product) if product else []
+        rows, totals, meta, detail_codes = [], None, None, []
+        if should_run:
+            rows, totals, meta = build_profit_rows(group_by, filters)
+            # When a product is specified, offer the detailed cost-audit download; a
+            # name may resolve to several codes (shown so the user can pick one).
+            detail_codes = resolve_codes(product) if product else []
+
         context = {
             **self.admin_site.each_context(request),
             "title": "Отчёт прибыли (FIFO)",
             "opts": self.model._meta,
+            "ran": should_run,
+            "all_products": all_products,
             "group_by": group_by,
             "group_by_options": [(key, GROUP_BY[key]["label"]) for key in GROUP_BY_ORDER],
             "filter_options": filter_options(),

@@ -27,6 +27,11 @@
 {% block content %}
 <form method="get" class="pf-form">
   <fieldset class="module aligned" style="padding:10px 14px; line-height:2.4;">
+    <label for="id_product" style="font-size:1.05em;">Товар (код или название):</label>
+    <input type="text" name="product" id="id_product" value="{{ filters.product }}"
+           placeholder="напр. 016621 или часть названия" size="40" autofocus>
+    <span class="pf-note">— выберите товар, чтобы посчитать его прибыль (быстро)</span>
+    <br>
     <label for="id_group_by">Группировка:</label>
     <select name="group_by" id="id_group_by">
       {% for key, label in group_by_options %}
@@ -60,14 +65,16 @@
       {% endfor %}
     </select>
     <br>
-    <label for="id_product">Товар (код или название):</label>
-    <input type="text" name="product" id="id_product" value="{{ filters.product }}"
-           placeholder="напр. 016621 или часть названия" size="34">
-    <br>
     <input type="submit" value="Сформировать" class="default">
     <button type="submit" name="format" value="xlsx">Скачать в Excel</button>
+    &nbsp;&nbsp;
+    <label for="id_all" style="font-weight:normal;">
+      <input type="checkbox" name="all_products" id="id_all" value="1" {% if all_products %}checked{% endif %} style="margin-right:4px;">по всем товарам (может считаться долго)
+    </label>
   </fieldset>
 </form>
+
+{% if ran %}
 
 {% if filters.product %}
 <div class="module" style="margin:1em 0; padding:10px 14px; line-height:1.8;">
@@ -151,4 +158,11 @@
     </tfoot>
   </table>
 </div>
+
+{% else %}
+<p class="pf-note" style="font-size:1.05em; margin-top:1em;">
+  Укажите <strong>товар</strong> (код или название) и нажмите «Сформировать» — отчёт посчитается по одному товару (быстро).
+  Чтобы посчитать прибыль сразу по всем товарам, отметьте «по всем товарам» — это может занять время.
+</p>
+{% endif %}
 {% endblock %}
