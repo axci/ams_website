@@ -34,6 +34,8 @@ from .models import (
     ReceiptLine,
     Sale,
     SaleLine,
+    SalesCorrection,
+    SalesCorrectionLine,
     StockAdjustment,
     StockAdjustmentLine,
     Transfer,
@@ -90,7 +92,9 @@ class InboundRecord:
 
 @dataclass
 class OutboundRecord:
-    """One outbound movement: a direct sale (``is_sale``) or a write-off."""
+    """One outbound movement: a direct sale (``is_sale``) or a write-off. For a sale,
+    ``qty`` and ``revenue`` are already net of any «Корректировка реализации»; the
+    ``corr_*`` fields expose that folded-in delta for the audit report."""
 
     sortkey: tuple
     code: str
@@ -105,6 +109,8 @@ class OutboundRecord:
     warehouse: str = ""
     price_type: str = ""
     revenue: Decimal = Decimal("0")
+    corr_qty: Decimal = Decimal("0")      # sales-correction quantity delta
+    corr_sum: Decimal = Decimal("0")      # sales-correction revenue delta
 
 
 # ---- freight & corrections (whole-table maps, optionally scoped to one code) ----
@@ -158,6 +164,30 @@ def correction_deltas(code=None):
     qs = ReceiptCorrectionLine.objects.filter(
         is_expense=False,
         document__corrected_type=ReceiptCorrection.CORRECTED_RECEIPT,
+    )
+    if code:
+        qs = qs.filter(code=code)
+    qs = qs.values(
+        "document__corrected_number", "document__corrected_date", "code",
+        "quantity", "quantity_before", "line_sum", "sum_before",
+    )
+    for row in qs.iterator(chunk_size=CHUNK):
+        key = (row["document__corrected_number"], row["document__corrected_date"], row["code"])
+        corr[key][0] += _dec(row["quantity"]) - _dec(row["quantity_before"])
+        corr[key][1] += _dec(row["line_sum"]) - _dec(row["sum_before"])
+    return corr
+
+
+def sales_correction_deltas(code=None):
+    """``{(sale_number, sale_date, code): [qty_delta, sum_delta]}`` for «Корректировка
+    реализации» of a sale («Расходная накладная»), folded into the matching sale draw
+    (the revenue/COGS mirror of :func:`correction_deltas`). Keyed on the sale's number
+    («00НФ-…», reconstructed from ``correctedDoc``) and date, matching the sale draw
+    key in :func:`assemble_outbound`. Corrections of a non-sale (e.g. a prior
+    correction) or of an out-of-scope sale have no draw to land on and are ignored."""
+    corr = defaultdict(lambda: [Decimal("0"), Decimal("0")])
+    qs = SalesCorrectionLine.objects.filter(
+        document__corrected_type=SalesCorrection.CORRECTED_SALE,
     )
     if code:
         qs = qs.filter(code=code)
@@ -275,16 +305,25 @@ def assemble_inbound(freight, corr, code=None):
 
 # ---- outbound draws --------------------------------------------------------
 
-def assemble_outbound(code=None):
+def assemble_outbound(code=None, sales_corr=None):
     """Return ``(records, sale_no_code)`` — outbound :class:`OutboundRecord`s sorted
     into FIFO order (consumers assign the ``rank``), plus a count of sale lines with
-    no product code. ``code`` restricts to one product."""
+    no product code. ``code`` restricts to one product.
+
+    Direct sales «Продажа покупателю» are aggregated per (number, date, code) — a sale
+    never splits one code across warehouses, so this preserves every report dimension
+    — and ``sales_corr`` (from :func:`sales_correction_deltas`) is folded into the
+    matching sale retroactively: its quantity delta flows through FIFO (so COGS and the
+    remaining stock follow) and its sum delta adjusts revenue, at the sale's own date.
+    This is the revenue/COGS mirror of how a receipt correction folds into its lot."""
     records = []
     sale_no_code = 0
+    sales_corr = sales_corr or {}
 
     sale_qs = SaleLine.objects.filter(document__operation_type=Sale.SALE)
     if code:
         sale_qs = sale_qs.filter(code=code)
+    sales_agg = {}  # (number, date, code) -> aggregated sale fields
     for row in sale_qs.values(
         "document__number", "document__date", "document__counterparty",
         "document__organization", "document__warehouse", "document__price_type",
@@ -292,13 +331,35 @@ def assemble_outbound(code=None):
     ).iterator(chunk_size=CHUNK):
         if not row["code"]:
             sale_no_code += 1
+        key = (row["document__number"], row["document__date"], row["code"])
+        agg = sales_agg.get(key)
+        if agg is None:
+            agg = sales_agg[key] = {
+                "number": row["document__number"], "date": row["document__date"],
+                "code": row["code"], "product": row["product"],
+                "counterparty": row["document__counterparty"],
+                "organization": row["document__organization"],
+                "warehouse": row["warehouse"] or row["document__warehouse"],
+                "price_type": row["document__price_type"],
+                "qty": Decimal("0"), "revenue": Decimal("0"),
+            }
+        agg["qty"] += _dec(row["quantity"])
+        agg["revenue"] += _dec(row["line_sum"])
+        if not agg["product"] and row["product"]:
+            agg["product"] = row["product"]
+
+    for key, agg in sales_agg.items():
+        cq, cs = sales_corr.get(key, (Decimal("0"), Decimal("0")))
+        qty = agg["qty"] + cq
+        if qty <= 0:
+            continue  # the sale was fully reversed by corrections — no sale, no COGS
         records.append(OutboundRecord(
-            sortkey=(row["document__date"], 0, row["document__number"], row["code"]),
-            code=row["code"], date=row["document__date"], number=row["document__number"],
-            source=SALE, qty=_dec(row["quantity"]), is_sale=True, product=row["product"],
-            counterparty=row["document__counterparty"], organization=row["document__organization"],
-            warehouse=row["warehouse"] or row["document__warehouse"],
-            price_type=row["document__price_type"], revenue=_dec(row["line_sum"]),
+            sortkey=(agg["date"], 0, agg["number"], agg["code"]),
+            code=agg["code"], date=agg["date"], number=agg["number"],
+            source=SALE, qty=qty, is_sale=True, product=agg["product"],
+            counterparty=agg["counterparty"], organization=agg["organization"],
+            warehouse=agg["warehouse"], price_type=agg["price_type"],
+            revenue=agg["revenue"] + cs, corr_qty=cq, corr_sum=cs,
         ))
 
     # Write-offs: stock «Списание» ...

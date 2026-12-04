@@ -39,6 +39,7 @@ from reports.cogs_assembly import (
     assemble_inbound,
     assemble_outbound,
     correction_deltas,
+    sales_correction_deltas,
 )
 from reports.costing import CostResult, Draw, Lot, run_fifo
 from reports.models import ProfitEntry
@@ -63,7 +64,8 @@ class Command(BaseCommand):
             for i, r in enumerate(inbound)
         ]
 
-        outbound, sale_no_code = assemble_outbound()
+        sales_corr = sales_correction_deltas()
+        outbound, sale_no_code = assemble_outbound(sales_corr=sales_corr)
         draws = []
         sales = []  # uid -> OutboundRecord
         for i, r in enumerate(outbound):
@@ -78,6 +80,9 @@ class Command(BaseCommand):
         results, stats = run_fifo(lots, draws)
 
         revenue_total = sum((r.revenue for r in sales), Decimal("0"))
+        corr_sales = sum(1 for r in sales if r.corr_qty or r.corr_sum)
+        corr_qty_total = sum((r.corr_qty for r in sales), Decimal("0"))
+        corr_sum_total = sum((r.corr_sum for r in sales), Decimal("0"))
         self.stdout.write(
             "FIFO-расчёт: "
             f"партий(lots) {stats.lots} по {stats.codes} кодам; "
@@ -88,6 +93,11 @@ class Command(BaseCommand):
             f"(без партии {stats.writeoff_shortfall_qty} ед.); "
             f"остаток на складе {stats.leftover_qty} ед. на {stats.leftover_cost}."
         )
+        if corr_sales:
+            self.stdout.write(
+                f"Корректировки реализации: учтено в {corr_sales} продажах "
+                f"(Δкол-во {corr_qty_total}, Δвыручка {corr_sum_total})."
+            )
         if orphan_freight:
             self.stdout.write(self.style.WARNING(
                 f"Доставка без привязки к поступлению: {orphan_freight} "

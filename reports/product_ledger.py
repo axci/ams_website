@@ -27,6 +27,7 @@ from .cogs_assembly import (
     assemble_inbound,
     assemble_outbound,
     correction_deltas,
+    sales_correction_deltas,
 )
 from .costing import Draw, Lot, run_fifo
 
@@ -123,7 +124,8 @@ def build_product_ledger(code):
     freight, _orphan = addexpense_freight(code=code)
     corr = correction_deltas(code=code)
     inbound = assemble_inbound(freight, corr, code=code)
-    outbound, _no_code = assemble_outbound(code=code)
+    sales_corr = sales_correction_deltas(code=code)
+    outbound, _no_code = assemble_outbound(code=code, sales_corr=sales_corr)
 
     lots = [
         Lot(code=r.code, date=r.date, rank=i, qty=r.qty, cost=r.cost, ref=_inbound_ref(r))
@@ -165,6 +167,8 @@ def build_product_ledger(code):
                 "party": (r.counterparty or "").strip(),
                 "qty_out": ev.qty_out, "cogs": ev.cogs, "shortfall": ev.shortfall,
                 "revenue": revenue, "profit": (revenue - ev.cogs) if r.is_sale else None,
+                "corr_qty": r.corr_qty if r.is_sale else Decimal("0"),
+                "corr_sum": r.corr_sum if r.is_sale else Decimal("0"),
                 "is_sale": r.is_sale,
                 "consumed": [
                     {"lot_ref": c.lot_ref, "lot_date": c.lot_date, "qty": c.qty,
@@ -182,6 +186,8 @@ def build_product_ledger(code):
     surplus_val = sum((r.cost for r in inbound if r.source == STOCKIN), Decimal("0"))
     writeoff_qty = sum((r.qty for r in outbound if not r.is_sale), Decimal("0"))
     revenue = sum((r.revenue for r in sales.values()), Decimal("0"))
+    sales_corr_qty = sum((r.corr_qty for r in sales.values()), Decimal("0"))
+    sales_corr_sum = sum((r.corr_sum for r in sales.values()), Decimal("0"))
 
     summary = {
         "opening_qty": opening_qty, "opening_val": opening_val,
@@ -190,6 +196,7 @@ def build_product_ledger(code):
         "in_qty": opening_qty + purchase_qty + surplus_qty,
         "in_val": opening_val + purchase_val + surplus_val,
         "sale_lines": stats.sale_lines, "sold_qty": sum((r.qty for r in sales.values()), Decimal("0")),
+        "sales_corr_qty": sales_corr_qty, "sales_corr_sum": sales_corr_sum,
         "revenue": revenue, "cogs": stats.sale_cogs, "profit": revenue - stats.sale_cogs,
         "shortfall_qty": stats.sale_shortfall_qty,
         "writeoff_moves": stats.writeoff_moves, "writeoff_qty": writeoff_qty,
@@ -278,6 +285,8 @@ def build_product_ledger_xlsx(code):
         ("Оприходование (излишки)", s["surplus_qty"], s["surplus_val"]),
         ("Итого приход", s["in_qty"], s["in_val"]),
         ("Продано", s["sold_qty"], s["revenue"]),
+        *([("в т.ч. корректировки реализации", s["sales_corr_qty"], s["sales_corr_sum"])]
+          if (s["sales_corr_qty"] or s["sales_corr_sum"]) else []),
         ("Себестоимость продаж", None, s["cogs"]),
         ("Прибыль", None, s["profit"]),
         ("Продано без себестоимости (shortfall), ед.", s["shortfall_qty"], None),

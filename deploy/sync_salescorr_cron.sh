@@ -12,7 +12,8 @@
 # (SALESCORR_1C_URL) is read from .env by Django.
 #
 # Schedule it a little OFF the other sync times (they open a tunnel on the same
-# local port), e.g. 10:10 / 16:10 via launchd (ru.asibir.syncsalescorr) or cron.
+# local port), e.g. 10:15 / 16:15 — after sync_sales (~10:10) and before
+# compute_cogs (~10:20) — via launchd (ru.asibir.syncsalescorr) or cron.
 #
 # Leave ERP_DB_TUNNEL unset (or 0) in sync_erp.env to sync the LOCAL database.
 
