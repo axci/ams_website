@@ -594,6 +594,111 @@ class SaleLine(models.Model):
         return f"{self.product}: {self.quantity} = {self.line_sum}"
 
 
+class SalesCorrection(models.Model):
+    """A «Корректировка реализации» from 1С (loaded by ``sync_salescorr``) — adjusts
+    the quantity/value of an earlier sale. The corrected document is named by a 1С
+    presentation string in ``corrected_doc``; it is parsed into ``corrected_type`` +
+    ``corrected_number`` + ``corrected_date``. When ``corrected_type`` is «Расходная
+    накладная» (the УНФ sales document) it is joined to [[Sale]] on
+    (corrected_number, corrected_date) — the «00НФ-…» series, reconstructed with the
+    shared [[receipt_ref]] parser, exactly as receipts are. A few corrections instead
+    correct a prior «Корректировка реализации»; those are stored but are not a sale link.
+
+    Lines (``SalesCorrectionLine``) carry both the new and the before-change
+    quantity/sum; the correction's effect is the delta (usually a decrease — e.g. a
+    customer return or a repricing). ``amount`` is the new total, ``amount_delta`` the
+    net change. Unlike a receipt correction the feed has goods lines only (no service
+    lines). ``(number, date)`` is unique in the feed but ``number`` alone is not → full
+    refresh, no unique constraint. Mirrors [[ReceiptCorrection]] on the revenue side.
+    """
+
+    CORRECTED_SALE = "Расходная накладная"
+
+    operation_type = models.CharField(
+        "вид операции", max_length=64, blank=True, default="", db_index=True,
+        help_text="Напр. «Корректировка по согласованию сторон» или «Исправление в первичных документах».",
+    )
+    number = models.CharField("номер", max_length=32, db_index=True)
+    date = models.DateField("дата", db_index=True)
+    counterparty = models.CharField("контрагент", max_length=255, blank=True, default="")
+    comment = models.TextField("комментарий", blank=True, default="")
+    organization = models.CharField("организация", max_length=128, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    corrected_doc = models.CharField(
+        "исправляемый документ", max_length=255, blank=True, default="",
+        help_text="Представление исправляемого документа из 1С (как в поле correctedDoc).",
+    )
+    corrected_type = models.CharField(
+        "вид исправляемого документа", max_length=128, blank=True, default="", db_index=True,
+        help_text="«Расходная накладная» (реализация) или «Корректировка реализации».",
+    )
+    corrected_number = models.CharField(
+        "номер исправляемого документа", max_length=32, blank=True, default="",
+        help_text="Номер исправляемого документа (напр. «00НФ-109054»), для связи с реализацией.",
+    )
+    corrected_date = models.DateField("дата исправляемого документа", null=True, blank=True)
+    amount = models.DecimalField(
+        "сумма (после)", max_digits=15, decimal_places=2, default=0,
+        help_text="Сумма строк после корректировки.",
+    )
+    amount_delta = models.DecimalField(
+        "изменение суммы", max_digits=15, decimal_places=2, default=0,
+        help_text="Итоговое изменение суммы (после − до); обычно отрицательное.",
+    )
+    synced_at = models.DateTimeField("обновлено синхронизацией", auto_now=True)
+
+    class Meta:
+        verbose_name = "корректировка реализации"
+        verbose_name_plural = "Корректировки реализации"
+        ordering = ["-date", "-number"]
+        indexes = [models.Index(fields=["corrected_number", "corrected_date"])]
+
+    def __str__(self):
+        return f"{self.number} от {self.date} → {self.corrected_doc}"
+
+    @property
+    def corrects_sale(self):
+        """True when the corrected document is a sale («Расходная накладная»)."""
+        return self.corrected_type == self.CORRECTED_SALE
+
+
+class SalesCorrectionLine(models.Model):
+    """One goods line of a :class:`SalesCorrection`. Stores the value both after
+    (``quantity``/``line_sum``) and before (``quantity_before``/``sum_before``) the
+    correction; ``code`` ties the item to [[Sale]] (and the cost side) by product."""
+
+    document = models.ForeignKey(
+        SalesCorrection, on_delete=models.CASCADE, related_name="lines",
+        verbose_name="корректировка",
+    )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара.",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    quantity = models.DecimalField("количество (после)", max_digits=15, decimal_places=3, default=0)
+    quantity_before = models.DecimalField("количество (до)", max_digits=15, decimal_places=3, default=0)
+    line_sum = models.DecimalField("сумма (после)", max_digits=15, decimal_places=2, default=0)
+    sum_before = models.DecimalField("сумма (до)", max_digits=15, decimal_places=2, default=0)
+
+    class Meta:
+        verbose_name = "строка корректировки реализации"
+        verbose_name_plural = "строки корректировки реализации"
+        ordering = ["id"]
+
+    @property
+    def quantity_delta(self):
+        return self.quantity - self.quantity_before
+
+    @property
+    def sum_delta(self):
+        return self.line_sum - self.sum_before
+
+    def __str__(self):
+        return f"{self.product}: {self.quantity_before} → {self.quantity}"
+
+
 class OpeningBalance(models.Model):
     """«Ввод начальных остатков» from 1С (loaded by ``sync_openingbalance``) — the
     initial product stock at the data start. Dated 2024-10-31 (the day before the

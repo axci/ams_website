@@ -187,6 +187,16 @@ SALES_1C = {
     "TIMEOUT": int(os.environ.get("SALES_1C_TIMEOUT", "600") or "600"),
 }
 
+# Sales corrections (sync_salescorr): «Корректировка реализации» — adjusts an earlier
+# sale's quantity/value. Linked to a sale by correctedDoc («Расходная накладная»).
+# Same 1С / ERP creds.
+SALESCORR_1C = {
+    "URL": os.environ.get("SALESCORR_1C_URL", ""),
+    "USER": os.environ.get("SALESCORR_1C_USER", "") or os.environ.get("ERP_USER", ""),
+    "PASSWORD": os.environ.get("SALESCORR_1C_PASSWORD", "") or os.environ.get("ERP_PASSWORD", ""),
+    "TIMEOUT": int(os.environ.get("SALESCORR_1C_TIMEOUT", "180") or "180"),
+}
+
 # Opening balances (sync_openingbalance): «Ввод начальных остатков» — the initial
 # product stock (quantity + value) at the data start, used to seed the FIFO opening
 # lots for the profit report. Same 1С / ERP creds.
