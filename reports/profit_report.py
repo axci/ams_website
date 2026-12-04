@@ -7,11 +7,12 @@ warehouse / price type, for the admin report view and its .xlsx export. The shap
 mirrors the [[cashflow-report]] ОДДС (``build_rows`` + ``build_*_xlsx``).
 """
 import datetime
+import time
 from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO
 
 import openpyxl
-from django.db.models import Count, Max, Q, Sum
+from django.db.models import Count, Max, Sum
 from django.db.models.functions import TruncMonth
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -44,6 +45,57 @@ def normalize_group_by(value):
     return value if value in GROUP_BY else "code"
 
 
+# The report filters by product a lot (one product at a time) and needs the same
+# dropdown values on every render. Both would otherwise scan the whole ProfitEntry
+# table each request, which is what made the admin hang. We cache the small,
+# rarely-changing lookups (distinct products / dropdown values) per process for a
+# few minutes; the table is only rebuilt by compute_cogs (off-hours), so briefly
+# stale options are harmless.
+_CACHE_TTL = 300  # seconds
+_index_cache = {"ts": 0.0, "codes": None, "pairs": None}
+_options_cache = {"ts": 0.0, "data": None}
+
+
+def _product_index():
+    """``(codes_set, [(code, product), …])`` — distinct products, cached. Used to
+    resolve a product-name search to codes in Python instead of a per-request
+    ``ILIKE '%…%'`` scan of the whole table."""
+    from .models import ProfitEntry
+
+    now = time.time()
+    c = _index_cache
+    if c["pairs"] is not None and (now - c["ts"]) < _CACHE_TTL:
+        return c["codes"], c["pairs"]
+    pairs = [
+        (code, product)
+        for code, product in ProfitEntry.objects.values_list("code", "product").distinct()
+        if code
+    ]
+    c.update(ts=now, codes={code for code, _ in pairs}, pairs=pairs)
+    return c["codes"], c["pairs"]
+
+
+def resolve_product_codes(value):
+    """Codes for a product filter value: an exact номенклатуры ``code`` (indexed
+    lookup, no scan) or, failing that, every code whose product name contains the
+    text (from the cached product index)."""
+    from .models import ProfitEntry
+
+    value = (value or "").strip()
+    if not value:
+        return []
+    if ProfitEntry.objects.filter(code=value).exists():  # indexed — fast
+        return [value]
+    _codes, pairs = _product_index()
+    needle = value.casefold()
+    found, seen = [], set()
+    for code, product in pairs:
+        if product and needle in product.casefold() and code not in seen:
+            seen.add(code)
+            found.append(code)
+    return found
+
+
 def _filtered_qs(filters):
     from .models import ProfitEntry
 
@@ -53,25 +105,30 @@ def _filtered_qs(filters):
     if filters.get("date_to"):
         qs = qs.filter(sale_date__lte=filters["date_to"])
     if filters.get("product"):
-        # One product: an exact номенклатуры code, or a product-name substring.
-        p = filters["product"]
-        qs = qs.filter(Q(code=p) | Q(product__icontains=p))
+        # One product: resolve to code(s) and filter on the indexed `code` column
+        # (code__in=[] → an empty report, not the whole table).
+        qs = qs.filter(code__in=resolve_product_codes(filters["product"]))
     for field in FILTER_FIELDS:
         if filters.get(field):
             qs = qs.filter(**{field: filters[field]})
     return qs
 
 
-def filter_options():
+def filter_options(force=False):
     """Distinct values for the report's filter dropdowns (organization / warehouse
-    / price type), from the whole table."""
+    / price type). Cached per process for a few minutes (each is a table scan)."""
     from .models import ProfitEntry
 
+    now = time.time()
+    c = _options_cache
+    if not force and c["data"] is not None and (now - c["ts"]) < _CACHE_TTL:
+        return c["data"]
     opts = {}
     for field in FILTER_FIELDS:
         opts[field] = sorted(
             v for v in ProfitEntry.objects.values_list(field, flat=True).distinct() if v
         )
+    c.update(ts=now, data=opts)
     return opts
 
 

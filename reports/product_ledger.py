@@ -87,22 +87,25 @@ def resolve_codes(query, limit=50):
     narrow the report and to offer the per-product cost-audit download."""
     from .models import ProfitEntry
 
+    from .profit_report import _product_index
+
     q = (query or "").strip()
     if not q:
         return []
     exact = ProfitEntry.objects.filter(code=q).values_list("code", "product").first()
-    if exact:
+    if exact:  # indexed lookup — fast
         return [(exact[0], (exact[1] or "").strip())]
-    seen = {}
-    for c, p in (
-        ProfitEntry.objects.filter(product__icontains=q)
-        .values_list("code", "product").order_by("code")
-    ):
-        if c not in seen:
-            seen[c] = (p or "").strip()
-            if len(seen) >= limit:
+    # Name search: match against the cached product index (no per-request scan).
+    _codes, pairs = _product_index()
+    needle = q.casefold()
+    out, seen = [], set()
+    for c, p in sorted(pairs):
+        if p and needle in p.casefold() and c not in seen:
+            seen.add(c)
+            out.append((c, p.strip()))
+            if len(out) >= limit:
                 break
-    return [(c, seen[c]) for c in seen]
+    return out
 
 
 def _unit(value, qty):
