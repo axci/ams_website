@@ -18,11 +18,14 @@ lives in :mod:`reports.costing` (no DB). In outline:
 3. **Inbound lots** — opening balances «Ввод начальных остатков» (the earliest lots,
    at their stated value), receipt goods lines (landed cost = line value + the
    receipt's own expense lines + the freight from step 1 ± the delta from step 2),
-   plus inventory-count surplus («Оприходование»).
-4. **Outbound draws** — direct sales «Продажа покупателю» (costed → a profit row),
-   plus write-offs (stock «Списание» and «Списание на расходы») that consume lots
-   but produce no row. «Перемещение» is skipped (company-wide FIFO is location-free),
-   and commission/OZON flows are out of scope (separate report).
+   inventory-count surplus («Оприходование»), plus commission returns «Возврат от
+   комиссионера» re-entered at the product's average landed cost (the feed values them
+   at retail).
+4. **Outbound draws** — revenue sales (direct «Продажа покупателю» AND consignment
+   «Передача на комиссию» to a commission agent) costed → a profit row; plus write-offs
+   (stock «Списание» and «Списание на расходы») that consume lots but produce no row.
+   «Перемещение» is skipped (company-wide FIFO is location-free); «Выкуп комиссионером»
+   is excluded (would double-count consigned goods).
 5. **Replay** per product ``code`` in date order → a FIFO COGS per sale line.
 
 See [[profit-report]] for the costing decisions and their caveats (notably the

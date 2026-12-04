@@ -42,16 +42,27 @@ from .models import (
     TransferLine,
 )
 
-# Receipt operation types that add inventory we cost. «Возврат от комиссионера» is
-# intentionally excluded (a commission/OZON flow — a separate report), matching the
-# exclusion of «Передача на комиссию» / «Выкуп комиссионером» on the sales side.
+# Receipt operation types whose goods we cost into FIFO stock at their landed value:
+# supplier purchases and customer returns. «Возврат от комиссионера» (goods back from
+# a commission agent) ALSO re-enters stock, but the feed values it at the marketplace
+# RETAIL price (~3× cost), so it is NOT listed here — assemble_inbound adds it
+# separately, re-valued at the product's average landed cost so a later resale is not
+# over-costed.
 PURCHASE = "Поступление от поставщика"
 RETURN_FROM_CUSTOMER = "Возврат от покупателя"
+RETURN_FROM_COMMISSION = "Возврат от комиссионера"
 INBOUND_RECEIPT_TYPES = (PURCHASE, RETURN_FROM_CUSTOMER)
+
+# Sale operation types counted as revenue — each costed → a profit row: direct sales
+# «Продажа покупателю» and consignment hand-offs to a commission agent (OZON/WB)
+# «Передача на комиссию» (booked at the transfer/retail sum). «Выкуп комиссионером»
+# stays excluded (it would double-count goods already handed over on consignment).
+REVENUE_SALE_TYPES = (Sale.SALE, Sale.COMMISSION)
 
 # Inbound / outbound source kinds (also drive the audit report's labels).
 OPENING = "opening"
 RECEIPT = "receipt"
+RETURN_COMM = "return_comm"
 STOCKIN = "stockin"
 SALE = "sale"
 STOCKOUT = "stockout"
@@ -299,6 +310,53 @@ def assemble_inbound(freight, corr, code=None):
                 source=STOCKIN, qty=qty, cost=_dec(row["line_sum"]), base=_dec(row["line_sum"]),
             ))
 
+    # Commission returns «Возврат от комиссионера» — goods back from the agent. The
+    # feed values them at the marketplace RETAIL price (~3× cost), which would inflate
+    # the COGS of any later resale, so re-enter them at the product's AVERAGE landed
+    # cost from the stock built above (opening + purchases + surplus) — keeping the
+    # quantity balanced and later COGS at true cost. Fallback to the feed value only
+    # when the code has no other inbound to derive a cost from.
+    avg = {}  # code -> [qty, cost]
+    for r in records:
+        a = avg.get(r.code)
+        if a is None:
+            avg[r.code] = [r.qty, r.cost]
+        else:
+            a[0] += r.qty
+            a[1] += r.cost
+
+    rcom = Receipt.objects.filter(operation_type=RETURN_FROM_COMMISSION)
+    if code:
+        rcom = rcom.filter(lines__code=code).distinct()
+    rcom_ids = list(rcom.values_list("id", flat=True))
+    rcom_meta = {
+        r["id"]: r for r in Receipt.objects.filter(id__in=rcom_ids).values(
+            "id", "number", "date", "counterparty", "operation_type",
+        )
+    }
+    rcom_agg = defaultdict(lambda: [Decimal("0"), Decimal("0")])  # (rid, code) -> [qty, feed_sum]
+    for row in ReceiptLine.objects.filter(
+        receipt_id__in=rcom_ids, is_expense=False,
+    ).values("receipt_id", "code", "quantity", "line_sum").iterator(chunk_size=CHUNK):
+        if code and row["code"] != code:
+            continue
+        acc = rcom_agg[(row["receipt_id"], row["code"])]
+        acc[0] += _dec(row["quantity"])
+        acc[1] += _dec(row["line_sum"])
+    for (rid, c), (qty, feed_sum) in rcom_agg.items():
+        if qty <= 0:
+            continue
+        m = rcom_meta.get(rid)
+        if not m:
+            continue
+        a = avg.get(c)
+        cost = (a[1] / a[0] * qty) if (a and a[0] > 0) else feed_sum
+        records.append(InboundRecord(
+            sortkey=(m["date"], 0, m["number"], c), code=c, date=m["date"],
+            number=m["number"], source=RETURN_COMM, qty=qty, cost=cost, base=cost,
+            counterparty=m["counterparty"], operation_type=m["operation_type"],
+        ))
+
     records.sort(key=lambda r: r.sortkey)
     return records
 
@@ -310,17 +368,18 @@ def assemble_outbound(code=None, sales_corr=None):
     into FIFO order (consumers assign the ``rank``), plus a count of sale lines with
     no product code. ``code`` restricts to one product.
 
-    Direct sales «Продажа покупателю» are aggregated per (number, date, code) — a sale
-    never splits one code across warehouses, so this preserves every report dimension
-    — and ``sales_corr`` (from :func:`sales_correction_deltas`) is folded into the
-    matching sale retroactively: its quantity delta flows through FIFO (so COGS and the
-    remaining stock follow) and its sum delta adjusts revenue, at the sale's own date.
-    This is the revenue/COGS mirror of how a receipt correction folds into its lot."""
+    Revenue sales (``REVENUE_SALE_TYPES`` — direct «Продажа покупателю» and consignment
+    «Передача на комиссию») are aggregated per (number, date, code) — a sale never
+    splits one code across warehouses, so this preserves every report dimension — and
+    ``sales_corr`` (from :func:`sales_correction_deltas`) is folded into the matching
+    sale retroactively: its quantity delta flows through FIFO (so COGS and the remaining
+    stock follow) and its sum delta adjusts revenue, at the sale's own date. This is the
+    revenue/COGS mirror of how a receipt correction folds into its lot."""
     records = []
     sale_no_code = 0
     sales_corr = sales_corr or {}
 
-    sale_qs = SaleLine.objects.filter(document__operation_type=Sale.SALE)
+    sale_qs = SaleLine.objects.filter(document__operation_type__in=REVENUE_SALE_TYPES)
     if code:
         sale_qs = sale_qs.filter(code=code)
     sales_agg = {}  # (number, date, code) -> aggregated sale fields

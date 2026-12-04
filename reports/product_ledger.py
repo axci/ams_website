@@ -19,6 +19,7 @@ from openpyxl.utils import get_column_letter
 from .cogs_assembly import (
     OPENING,
     RECEIPT,
+    RETURN_COMM,
     SALE,
     STOCKIN,
     STOCKOUT,
@@ -37,6 +38,7 @@ CENTS = Decimal("0.01")
 DOC_LABELS = {
     OPENING: "Нач. остаток",
     STOCKIN: "Оприходование (излишки)",
+    RETURN_COMM: "Возврат от комиссионера",
     SALE: "Продажа",
     STOCKOUT: "Списание (склад)",
     WRITEOFF: "Списание на расходы",
@@ -48,6 +50,8 @@ def _inbound_ref(r):
         return f"{r.operation_type} {r.number}".strip()
     if r.source == STOCKIN:
         return f"Оприходование {r.number}"
+    if r.source == RETURN_COMM:
+        return f"Возврат от комиссионера {r.number}"
     return "Ввод начальных остатков"
 
 
@@ -184,6 +188,8 @@ def build_product_ledger(code):
     purchase_val = sum((r.cost for r in inbound if r.source == RECEIPT), Decimal("0"))
     surplus_qty = sum((r.qty for r in inbound if r.source == STOCKIN), Decimal("0"))
     surplus_val = sum((r.cost for r in inbound if r.source == STOCKIN), Decimal("0"))
+    retcomm_qty = sum((r.qty for r in inbound if r.source == RETURN_COMM), Decimal("0"))
+    retcomm_val = sum((r.cost for r in inbound if r.source == RETURN_COMM), Decimal("0"))
     writeoff_qty = sum((r.qty for r in outbound if not r.is_sale), Decimal("0"))
     revenue = sum((r.revenue for r in sales.values()), Decimal("0"))
     sales_corr_qty = sum((r.corr_qty for r in sales.values()), Decimal("0"))
@@ -193,8 +199,9 @@ def build_product_ledger(code):
         "opening_qty": opening_qty, "opening_val": opening_val,
         "purchase_qty": purchase_qty, "purchase_val": purchase_val,
         "surplus_qty": surplus_qty, "surplus_val": surplus_val,
-        "in_qty": opening_qty + purchase_qty + surplus_qty,
-        "in_val": opening_val + purchase_val + surplus_val,
+        "retcomm_qty": retcomm_qty, "retcomm_val": retcomm_val,
+        "in_qty": opening_qty + purchase_qty + surplus_qty + retcomm_qty,
+        "in_val": opening_val + purchase_val + surplus_val + retcomm_val,
         "sale_lines": stats.sale_lines, "sold_qty": sum((r.qty for r in sales.values()), Decimal("0")),
         "sales_corr_qty": sales_corr_qty, "sales_corr_sum": sales_corr_sum,
         "revenue": revenue, "cogs": stats.sale_cogs, "profit": revenue - stats.sale_cogs,
@@ -283,6 +290,8 @@ def build_product_ledger_xlsx(code):
         ("Начальный остаток", s["opening_qty"], s["opening_val"]),
         ("Поступления (с доставкой/корр.)", s["purchase_qty"], s["purchase_val"]),
         ("Оприходование (излишки)", s["surplus_qty"], s["surplus_val"]),
+        *([("Возврат от комиссионера (по себест.)", s["retcomm_qty"], s["retcomm_val"])]
+          if (s["retcomm_qty"] or s["retcomm_val"]) else []),
         ("Итого приход", s["in_qty"], s["in_val"]),
         ("Продано", s["sold_qty"], s["revenue"]),
         *([("в т.ч. корректировки реализации", s["sales_corr_qty"], s["sales_corr_sum"])]

@@ -779,9 +779,12 @@ class ProfitEntry(models.Model):
 
     Scope / caveats:
 
-    * Only direct sales «Продажа покупателю» are costed here; commission/OZON flows
-      («Передача на комиссию», «Выкуп комиссионером») are excluded — revenue for
-      those comes from a separate OZON report.
+    * Revenue sales are direct «Продажа покупателю» AND consignment hand-offs «Передача
+      на комиссию» (OZON/WB), the latter booked at the transfer/retail sum when goods
+      ship to the agent (gross of the marketplace commission, so revenue/margin on those
+      rows is the intended retail, not the finally-realized, amount; price_type «OZON»
+      isolates them). «Выкуп комиссионером» is excluded (would double-count). Commission
+      returns «Возврат от комиссионера» re-enter stock at average landed cost.
     * ``cogs`` is the FIFO landed cost of ``costed_qty`` only. When ``shortfall_qty``
       > 0 the product ran out of FIFO lots (stock received before the opening-balance
       start), so ``cogs`` is understated and ``profit`` overstated for those units —
