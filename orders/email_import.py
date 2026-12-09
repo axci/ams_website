@@ -111,6 +111,13 @@ def _parse_qty(value):
     return rounded if rounded > 0 else None
 
 
+def _is_total_row(name):
+    """True for a table's «Итого»/«Всего» total or summary line (not a product),
+    so such a row is never mistaken for an item with a missing barcode."""
+    low = _clean(name).lower().lstrip()
+    return low.startswith("итого") or low.startswith("всего")
+
+
 def _header_columns(cells):
     """Map code/name/qty to 0-based indices from an nkoil_sections header row,
     falling back to the default layout for any label that isn't found."""
@@ -244,10 +251,16 @@ def parse_supplier_barcodes(rows):
                             header[label] = value
             continue
         code = _clean(cells[code_i]) if code_i < len(cells) else ""
-        if not code:
-            continue  # blank row / «Итого» / footer (no barcode)
         name = _clean(cells[name_i]) if (name_i is not None and name_i < len(cells)) else ""
         quantity = _parse_qty(cells[qty_i]) if qty_i < len(cells) else None
+        if not code:
+            # No barcode. Blank rows, the «Итого» total and the footer carry no
+            # product name — skip those. But a row that still names a product is a
+            # real item whose «Штрих-код» cell was left empty: keep it with an empty
+            # code so it is reported as "not found" instead of silently dropped.
+            if name and not _is_total_row(name):
+                items.append(ParsedLine(code="", name=name, quantity=quantity or 0, row=idx))
+            continue
         items.append(ParsedLine(code=code, name=name, quantity=quantity or 0, row=idx))
 
     if not items:
@@ -485,6 +498,52 @@ def match_product(code, match_by="nkoil_code"):
 # Order creation
 # --------------------------------------------------------------------------- #
 @dataclass
+class OrderReport:
+    """Per-section outcome for the «Отчёт об импорте»: the order (if created), its
+    consignee, how many lines matched, and the lines that did not."""
+
+    pk: object = None                 # Order pk, or None (dry-run draft / not created)
+    point_of_sale: str = ""
+    consignee_code: str = ""
+    consignee_name: str = ""
+    matched: int = 0
+    unmatched: list = field(default_factory=list)  # (code, name, qty, row)
+    skipped: list = field(default_factory=list)     # (code, name, qty, row)
+
+    def _consignee(self):
+        if not self.consignee_code:
+            return "Грузополучатель: не указан"
+        if self.consignee_name:
+            return f"Грузополучатель: {self.consignee_code} «{self.consignee_name}»"
+        return f"Грузополучатель: {self.consignee_code}"
+
+    def _heading(self):
+        if self.pk is not None:
+            parts = [f"Заказ №{self.pk}"]
+        elif self.matched:
+            parts = ["Заказ (черновик)"]
+        else:
+            parts = ["Заказ не создан (нет сопоставленных позиций)"]
+        if self.point_of_sale:
+            parts.append(f"Точка продаж: {self.point_of_sale}")
+        parts.append(self._consignee())
+        return " — ".join(parts)
+
+    def render(self):
+        """The section's lines for the report."""
+        out = [self._heading(), f"  Сопоставлено позиций: {self.matched}"]
+        if self.unmatched:
+            out.append(f"  Не найдено позиций: {len(self.unmatched)}")
+            out += [f"    [стр.{row}] {code or 'без штрих-кода'} ×{qty} — {name}"
+                    for code, name, qty, row in self.unmatched]
+        if self.skipped:
+            out.append(f"  Пропущено (нет количества): {len(self.skipped)}")
+            out += [f"    [стр.{row}] {code} — {name}"
+                    for code, name, qty, row in self.skipped]
+        return out
+
+
+@dataclass
 class ImportResult:
     created_orders: list = field(default_factory=list)   # Order pks
     sections: int = 0
@@ -493,9 +552,7 @@ class ImportResult:
     unmatched: list = field(default_factory=list)        # (code, name, qty, row)
     skipped: list = field(default_factory=list)          # bad/zero qty lines
     notes: list = field(default_factory=list)
-    # One per created (or would-be) order, in order:
-    # (pk_or_None, consignee_code, matched, consignee_name, has_guid).
-    consignees: list = field(default_factory=list)
+    order_reports: list = field(default_factory=list)    # one OrderReport per section
 
     def summary(self):
         return (
@@ -504,30 +561,14 @@ class ImportResult:
             f"не найдено: {len(self.unmatched)}, пропущено: {len(self.skipped)}"
         )
 
-    @staticmethod
-    def _consignee_text(code, matched, name, has_guid):
-        """One order's Грузополучатель line for the report."""
-        if not code:
-            return "Грузополучатель: не указан (нет «Склад» в файле)"
-        if not matched:
-            return f"Грузополучатель: {code} — НЕ НАЙДЕН в справочнике (в 1С не передаётся)"
-        label = f"{code} «{name}»" if name else code
-        if not has_guid:
-            return f"Грузополучатель: {label} — в справочнике, но без GUID (в 1С не передаётся)"
-        return f"Грузополучатель: {label} — передаётся в 1С"
-
     def render_report(self):
-        """A human-readable report stored on the ImportedOrderEmail row."""
+        """The «Отчёт об импорте» stored on the ImportedOrderEmail row: a short summary
+        line, then one section per order — its number, consignee, the number of matched
+        positions and the positions that didn't match."""
         lines = [self.summary()]
-        if self.consignees:
-            lines.append("Заказы:")
-            for pk, code, matched, name, has_guid in self.consignees:
-                label = f"№{pk}" if pk is not None else "черновик"
-                lines.append(f"  {label} — {self._consignee_text(code, matched, name, has_guid)}")
-        for code, name, qty, row in self.unmatched:
-            lines.append(f"НЕ НАЙДЕН товар [стр.{row}]: {code} ×{qty} — {name}")
-        for code, name, qty, row in self.skipped:
-            lines.append(f"ПРОПУЩЕНО (нет кол-ва) [стр.{row}]: {code} — {name}")
+        for rep in self.order_reports:
+            lines.append("")
+            lines.extend(rep.render())
         lines.extend(self.notes)
         return "\n".join(lines)
 
@@ -581,15 +622,19 @@ def create_orders_for_email(
 
     with transaction.atomic():
         for section in sections:
+            rep = OrderReport(point_of_sale=section.point_of_sale)
             matched_lines = []
             for line in section.items:
                 result.lines += 1
+                entry = (line.code, line.name, line.quantity, line.row)
                 if line.quantity <= 0:
-                    result.skipped.append((line.code, line.name, line.quantity, line.row))
+                    result.skipped.append(entry)
+                    rep.skipped.append(entry)
                     continue
                 product = match_product(line.code, match_by)
                 if product is None:
-                    result.unmatched.append((line.code, line.name, line.quantity, line.row))
+                    result.unmatched.append(entry)
+                    rep.unmatched.append(entry)
                     continue
                 price = product.price_for_user(user)
                 if price is None:
@@ -599,15 +644,19 @@ def create_orders_for_email(
                     )
                 matched_lines.append((product, price, line.quantity))
                 result.matched += 1
+                rep.matched += 1
+
+            # Consignee code + name (the «Склад» АЗС code from the file). The 1С
+            # transmission status is intentionally not reported (not wired up yet).
+            code, _matched, name, _has_guid = _resolve_consignee_report(section.consignee_code)
+            rep.consignee_code, rep.consignee_name = code, name
+            result.order_reports.append(rep)
 
             if not matched_lines:
                 continue  # don't create an empty order
 
-            consignee = _resolve_consignee_report(section.consignee_code)
-
             if dry_run:
                 result.created_orders.append(None)  # a would-be order, no DB write
-                result.consignees.append((None, *consignee))
                 continue
 
             order = Order.objects.create(
@@ -632,7 +681,7 @@ def create_orders_for_email(
                 )
             order.recalculate_total()
             result.created_orders.append(order.pk)
-            result.consignees.append((order.pk, *consignee))
+            rep.pk = order.pk
 
         if dry_run:
             transaction.set_rollback(True)
