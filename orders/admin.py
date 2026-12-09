@@ -2,6 +2,7 @@ from io import BytesIO
 
 from django import forms
 from django.contrib import admin, messages
+from django.db.models import OuterRef, Subquery
 from django.shortcuts import redirect, render
 from django.urls import path
 
@@ -243,13 +244,28 @@ class PurchaseOrderAdmin(admin.ModelAdmin):
 
 @admin.register(ImportedOrderEmail)
 class ImportedOrderEmailAdmin(admin.ModelAdmin):
-    list_display = ("processed_at", "sender", "subject", "order_count", "received_at")
+    list_display = ("processed_at", "sender", "subject", "order_count", "warehouse", "received_at")
     search_fields = ("sender", "subject", "message_id")
     date_hierarchy = "processed_at"
     readonly_fields = (
         "message_id", "sender", "subject", "received_at", "processed_at",
         "order_count", "report",
     )
+
+    def get_queryset(self, request):
+        # All orders from one email share the same fulfilling warehouse (set once per
+        # source), so annotate it with a cheap subquery for the «Склад» column instead
+        # of joining every order.
+        qs = super().get_queryset(request)
+        warehouse = (
+            Order.objects.filter(imported_from_email=OuterRef("pk"))
+            .values("warehouse__name")[:1]
+        )
+        return qs.annotate(_warehouse=Subquery(warehouse))
+
+    @admin.display(description="Склад", ordering="_warehouse")
+    def warehouse(self, obj):
+        return obj._warehouse or "—"
 
     def has_add_permission(self, request):
         return False  # created only by the import command
