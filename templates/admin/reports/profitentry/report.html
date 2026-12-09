@@ -38,10 +38,20 @@
         <option value="{{ key }}" {% if key == group_by %}selected{% endif %}>{{ label }}</option>
       {% endfor %}
     </select>
+    <label for="id_year">Год:</label>
+    <select name="year" id="id_year">
+      <option value="">— все —</option>
+      {% for y in years %}
+        <option value="{{ y }}" {% if filters.year == y %}selected{% endif %}>{{ y }}</option>
+      {% endfor %}
+    </select>
+    <span class="pf-note">— быстрый фильтр (из предрасчёта)</span>
+    <br>
     <label for="id_date_from">Период с:</label>
     <input type="date" name="date_from" id="id_date_from" value="{{ filters.date_from }}">
     <label for="id_date_to">по:</label>
     <input type="date" name="date_to" id="id_date_to" value="{{ filters.date_to }}">
+    <span class="pf-note">— точный период (считается дольше)</span>
     <br>
     <label for="id_org">Организация:</label>
     <select name="organization" id="id_org">

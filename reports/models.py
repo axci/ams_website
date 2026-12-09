@@ -844,5 +844,39 @@ class ProfitEntry(models.Model):
             models.Index(fields=["warehouse", "sale_date"]),
         ]
 
+
+class ProfitProductYear(models.Model):
+    """Pre-aggregated profit per product per year — the fast source for the profit
+    report's product search and its all-products / by-year overview.
+
+    Built by ``compute_cogs`` in the same run that rebuilds :class:`ProfitEntry` (an
+    in-memory rollup of those rows), delete-all + bulk_create. One row per (``code``,
+    ``year``), so it is tiny next to the per-sale-line ``ProfitEntry``: the product
+    name→code lookup and the «по товарам» / «по годам» views scan a few thousand rows
+    instead of the whole sales table. Finer views — by month, customer, organization
+    or warehouse, or a day-level date range — still read ``ProfitEntry``.
+    """
+
+    code = models.CharField("код номенклатуры", max_length=32, db_index=True)
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    year = models.PositiveIntegerField("год", db_index=True)
+    quantity = models.DecimalField("количество", max_digits=18, decimal_places=3, default=0)
+    revenue = models.DecimalField("выручка", max_digits=18, decimal_places=2, default=0)
+    cogs = models.DecimalField("себестоимость (FIFO)", max_digits=18, decimal_places=2, default=0)
+    shortfall_qty = models.DecimalField(
+        "количество без себестоимости", max_digits=18, decimal_places=3, default=0,
+    )
+    profit = models.DecimalField("прибыль", max_digits=18, decimal_places=2, default=0)
+    lines = models.PositiveIntegerField("строк продаж", default=0)
+    computed_at = models.DateTimeField("рассчитано", db_index=True)
+
+    class Meta:
+        verbose_name = "прибыль по товару за год"
+        verbose_name_plural = "Прибыль по товарам за год"
+        ordering = ["-year", "-revenue"]
+        constraints = [
+            models.UniqueConstraint(fields=["code", "year"], name="uniq_profit_code_year"),
+        ]
+
     def __str__(self):
         return f"{self.sale_number} {self.code}: {self.revenue} − {self.cogs} = {self.profit}"

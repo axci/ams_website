@@ -45,7 +45,8 @@ from reports.cogs_assembly import (
     sales_correction_deltas,
 )
 from reports.costing import CostResult, Draw, Lot, run_fifo
-from reports.models import ProfitEntry
+from reports.models import ProfitEntry, ProfitProductYear
+from reports.profit_report import summarize_entries_by_code_year
 
 
 class Command(BaseCommand):
@@ -132,9 +133,17 @@ class Command(BaseCommand):
                 computed_at=now,
             ))
 
+        # Pre-aggregated per-(code, year) summary — the fast source for the report's
+        # product search and all-products / by-year views (an in-memory rollup of the
+        # rows just computed, so it always agrees with ProfitEntry).
+        summary = summarize_entries_by_code_year(entries, now)
+
         with transaction.atomic():
             deleted = ProfitEntry.objects.all().delete()[0]
             ProfitEntry.objects.bulk_create(entries, batch_size=1000)
+            ProfitProductYear.objects.all().delete()
+            ProfitProductYear.objects.bulk_create(summary, batch_size=1000)
         self.stdout.write(self.style.SUCCESS(
-            f"Готово: удалено {deleted} старых строк, записано {len(entries)} строк прибыли."
+            f"Готово: удалено {deleted} старых строк, записано {len(entries)} строк прибыли "
+            f"и {len(summary)} строк сводки (товар × год)."
         ))

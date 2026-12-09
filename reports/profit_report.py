@@ -13,7 +13,8 @@ from io import BytesIO
 
 import openpyxl
 from django.db.models import Count, Max, Sum
-from django.db.models.functions import TruncMonth
+from django.db.models.functions import ExtractYear, TruncMonth
+from django.utils import timezone
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -27,16 +28,17 @@ EMPTY_LABEL = "(не указано)"
 # produce thousands of rows; totals always reflect the full, uncapped data.
 HTML_ROW_LIMIT = 1000
 
-# group_by key -> {label, field}. "month" is special (TruncMonth of sale_date);
-# "code" also pulls a representative product name for the label.
+# group_by key -> {label, field}. "month"/"year" are special (TruncMonth /
+# ExtractYear of sale_date); "code" also pulls a representative product name.
 GROUP_BY = {
     "code": {"label": "Товар (код)", "field": "code"},
+    "year": {"label": "Год", "field": "year"},
     "counterparty": {"label": "Покупатель", "field": "counterparty"},
     "month": {"label": "Месяц", "field": "sale_date"},
     "organization": {"label": "Организация", "field": "organization"},
     "warehouse": {"label": "Склад", "field": "warehouse"},
 }
-GROUP_BY_ORDER = ["code", "counterparty", "month", "organization", "warehouse"]
+GROUP_BY_ORDER = ["code", "year", "counterparty", "month", "organization", "warehouse"]
 
 FILTER_FIELDS = ("organization", "warehouse", "price_type")
 
@@ -54,37 +56,62 @@ def normalize_group_by(value):
 _CACHE_TTL = 300  # seconds
 _index_cache = {"ts": 0.0, "codes": None, "pairs": None}
 _options_cache = {"ts": 0.0, "data": None}
+_years_cache = {"ts": 0.0, "data": None}
 
 
 def _product_index():
-    """``(codes_set, [(code, product), …])`` — distinct products, cached. Used to
-    resolve a product-name search to codes in Python instead of a per-request
-    ``ILIKE '%…%'`` scan of the whole table."""
-    from .models import ProfitEntry
+    """``(codes_set, [(code, product), …])`` — distinct sold products, cached. Backed
+    by the small :class:`ProfitProductYear` summary (a few thousand rows), so resolving
+    a product-name search to codes never scans the whole ``ProfitEntry`` table."""
+    from .models import ProfitProductYear
 
     now = time.time()
     c = _index_cache
     if c["pairs"] is not None and (now - c["ts"]) < _CACHE_TTL:
         return c["codes"], c["pairs"]
-    pairs = [
-        (code, product)
-        for code, product in ProfitEntry.objects.values_list("code", "product").distinct()
-        if code
-    ]
-    c.update(ts=now, codes={code for code, _ in pairs}, pairs=pairs)
+    seen, pairs = set(), []
+    # .order_by(...) before .distinct() so the Meta ordering columns aren't folded
+    # into the SELECT DISTINCT (which would defeat the de-duplication).
+    for code, product in (
+        ProfitProductYear.objects.order_by("code", "product")
+        .values_list("code", "product").distinct()
+    ):
+        if code and code not in seen:
+            seen.add(code)
+            pairs.append((code, product))
+    c.update(ts=now, codes=seen, pairs=pairs)
     return c["codes"], c["pairs"]
+
+
+def summary_years():
+    """Distinct years in the profit summary, newest first (cached). Powers the
+    report's «Год» dropdown."""
+    from .models import ProfitProductYear
+
+    now = time.time()
+    c = _years_cache
+    if c["data"] is not None and (now - c["ts"]) < _CACHE_TTL:
+        return c["data"]
+    # .order_by() clears the Meta ordering so its columns aren't folded into the
+    # DISTINCT (which would duplicate years on sqlite and error on Postgres).
+    years = sorted(
+        {y for y in ProfitProductYear.objects.order_by().values_list("year", flat=True).distinct() if y},
+        reverse=True,
+    )
+    c.update(ts=now, data=years)
+    return years
 
 
 def resolve_product_codes(value):
     """Codes for a product filter value: an exact номенклатуры ``code`` (indexed
-    lookup, no scan) or, failing that, every code whose product name contains the
-    text (from the cached product index)."""
-    from .models import ProfitEntry
+    lookup on the summary, no scan) or, failing that, every code whose product name
+    contains the text (from the cached product index)."""
+    from .models import ProfitProductYear
 
     value = (value or "").strip()
     if not value:
         return []
-    if ProfitEntry.objects.filter(code=value).exists():  # indexed — fast
+    if ProfitProductYear.objects.filter(code=value).exists():  # indexed — fast
         return [value]
     _codes, pairs = _product_index()
     needle = value.casefold()
@@ -104,6 +131,8 @@ def _filtered_qs(filters):
         qs = qs.filter(sale_date__gte=filters["date_from"])
     if filters.get("date_to"):
         qs = qs.filter(sale_date__lte=filters["date_to"])
+    if filters.get("year"):
+        qs = qs.filter(sale_date__year=filters["year"])
     if filters.get("product"):
         # One product: resolve to code(s) and filter on the indexed `code` column
         # (code__in=[] → an empty report, not the whole table).
@@ -151,19 +180,139 @@ def _margin(profit, revenue):
     return (profit / revenue) if revenue else None
 
 
+def summarize_entries_by_code_year(entries, computed_at):
+    """Roll up :class:`ProfitEntry` rows into per-(code, year) ``ProfitProductYear``
+    rows (unsaved). ``compute_cogs`` calls this to build the summary in the same pass
+    that rebuilds ``ProfitEntry``, so the two always agree."""
+    from .models import ProfitProductYear
+
+    acc = {}
+    for e in entries:
+        k = (e.code, e.sale_date.year)
+        a = acc.get(k)
+        if a is None:
+            a = acc[k] = {
+                "product": "", "revenue": Decimal(0), "cogs": Decimal(0),
+                "profit": Decimal(0), "quantity": Decimal(0),
+                "shortfall_qty": Decimal(0), "lines": 0,
+            }
+        if e.product and not a["product"]:
+            a["product"] = e.product
+        a["revenue"] += e.revenue
+        a["cogs"] += e.cogs
+        a["profit"] += e.profit
+        a["quantity"] += e.quantity
+        a["shortfall_qty"] += e.shortfall_qty
+        a["lines"] += 1
+    return [
+        ProfitProductYear(code=code, year=year, computed_at=computed_at, **vals)
+        for (code, year), vals in acc.items()
+    ]
+
+
+def _summary_eligible(group_by, filters):
+    """True when the pre-aggregated summary (:class:`ProfitProductYear`) can serve the
+    request: a by-code or by-year rollup with no filter finer than a whole year."""
+    return (
+        group_by in ("code", "year")
+        and not filters.get("date_from")
+        and not filters.get("date_to")
+        and not filters.get("organization")
+        and not filters.get("warehouse")
+        and not filters.get("price_type")
+    )
+
+
+def _summary_rows(group_by, filters, limit):
+    """``(rows, totals, meta)`` from the ``ProfitProductYear`` summary — the fast path
+    for the «по товарам» and «по годам» views (a scan of a few thousand rows)."""
+    from .models import ProfitProductYear
+
+    qs = ProfitProductYear.objects.all()
+    if filters.get("year"):
+        qs = qs.filter(year=filters["year"])
+    if filters.get("product"):
+        qs = qs.filter(code__in=resolve_product_codes(filters["product"]))
+
+    key, order = ("year", ["-year"]) if group_by == "year" else ("code", ["-revenue"])
+    ann = {
+        "revenue": Sum("revenue"), "cogs": Sum("cogs"), "profit": Sum("profit"),
+        "quantity": Sum("quantity"), "shortfall": Sum("shortfall_qty"),
+        "lines": Sum("lines"),
+    }
+    if group_by == "code":
+        ann["_product"] = Max("product")
+    grouped = qs.values(key).annotate(**ann).order_by(*order)
+
+    full_count = grouped.count()
+    if limit is not None:
+        grouped = grouped[:limit]
+
+    rows = []
+    for r in grouped:
+        revenue = r["revenue"] or Decimal(0)
+        cogs = r["cogs"] or Decimal(0)
+        profit = r["profit"] or Decimal(0)
+        margin = _margin(profit, revenue)
+        rows.append({
+            "label": _row_label(group_by, r[key], r),
+            "code": (r[key] or "") if group_by == "code" else "",
+            "revenue": revenue, "cogs": cogs, "profit": profit,
+            "quantity": r["quantity"] or Decimal(0),
+            "shortfall": r["shortfall"] or Decimal(0),
+            "margin": margin, "lines": r["lines"] or 0,
+            "revenue_disp": _money(revenue), "cogs_disp": _money(cogs),
+            "profit_disp": _money(profit), "quantity_disp": _qty(r["quantity"] or Decimal(0)),
+            "shortfall_disp": _qty(r["shortfall"] or Decimal(0)), "margin_disp": _pct(margin),
+        })
+
+    agg = qs.aggregate(
+        revenue=Sum("revenue"), cogs=Sum("cogs"), profit=Sum("profit"),
+        quantity=Sum("quantity"), shortfall=Sum("shortfall_qty"), lines=Sum("lines"),
+    )
+    t_rev = agg["revenue"] or Decimal(0)
+    t_cogs = agg["cogs"] or Decimal(0)
+    t_profit = agg["profit"] or Decimal(0)
+    t_qty = agg["quantity"] or Decimal(0)
+    t_short = agg["shortfall"] or Decimal(0)
+    t_margin = _margin(t_profit, t_rev)
+    totals = {
+        "revenue": t_rev, "cogs": t_cogs, "profit": t_profit, "quantity": t_qty,
+        "shortfall": t_short, "margin": t_margin, "lines": agg["lines"] or 0,
+        "revenue_disp": _money(t_rev), "cogs_disp": _money(t_cogs),
+        "profit_disp": _money(t_profit), "quantity_disp": _qty(t_qty),
+        "shortfall_disp": _qty(t_short), "margin_disp": _pct(t_margin),
+    }
+    meta = {
+        "group_by": group_by, "group_label": GROUP_BY[group_by]["label"],
+        "full_count": full_count, "shown": len(rows),
+        "truncated": limit is not None and full_count > len(rows),
+    }
+    return rows, totals, meta
+
+
 def build_profit_rows(group_by, filters, limit=HTML_ROW_LIMIT):
     """Return ``(rows, totals, meta)`` for the chosen grouping.
 
     ``rows`` is a list of dicts (label + raw Decimals + display strings), capped at
     ``limit`` (None = no cap). ``totals`` is the uncapped grand total. ``meta`` notes
-    whether the display was truncated and the full group count.
+    whether the display was truncated and the full group count. By-code / by-year
+    rollups with no sub-year filter are served from the fast ``ProfitProductYear``
+    summary; everything else reads ``ProfitEntry``.
     """
     group_by = normalize_group_by(group_by)
+    if _summary_eligible(group_by, filters):
+        return _summary_rows(group_by, filters, limit)
+
     conf = GROUP_BY[group_by]
     qs = _filtered_qs(filters)
 
     if group_by == "month":
         grouped = qs.annotate(_g=TruncMonth("sale_date")).values("_g")
+        key = "_g"
+        order = ["_g"]
+    elif group_by == "year":
+        grouped = qs.annotate(_g=ExtractYear("sale_date")).values("_g")
         key = "_g"
         order = ["_g"]
     else:
@@ -232,6 +381,8 @@ def _row_label(group_by, value, row):
         if not value:
             return EMPTY_LABEL
         return f"{_MONTHS_RU[value.month]} {value.year}"
+    if group_by == "year":
+        return str(value) if value else EMPTY_LABEL
     if group_by == "code":
         code = value or ""
         product = (row.get("_product") or "").strip()
@@ -281,6 +432,8 @@ def build_profit_xlsx(group_by, filters):
     # Title + the active filters.
     ws.cell(row=1, column=1, value=f"Отчёт прибыли (FIFO) — по: {meta['group_label']}").font = Font(bold=True, size=14)
     bits = []
+    if filters.get("year"):
+        bits.append(f"год: {filters['year']}")
     if filters.get("date_from") or filters.get("date_to"):
         bits.append(f"период {filters.get('date_from') or '…'} — {filters.get('date_to') or '…'}")
     if filters.get("product"):

@@ -19,6 +19,7 @@ from .profit_report import (
     build_profit_xlsx,
     filter_options,
     normalize_group_by,
+    summary_years,
 )
 from .profit_report import parse_date as parse_report_date
 from .product_ledger import build_product_ledger_xlsx, resolve_codes
@@ -607,20 +608,22 @@ class ProfitEntryAdmin(admin.ModelAdmin):
         group_by = normalize_group_by(request.GET.get("group_by") or "code")
         product = (request.GET.get("product") or "").strip()
         all_products = bool(request.GET.get("all_products"))
+        year_raw = (request.GET.get("year") or "").strip()
         filters = {
             "date_from": parse_report_date(request.GET.get("date_from")),
             "date_to": parse_report_date(request.GET.get("date_to")),
+            "year": int(year_raw) if year_raw.isdigit() else "",
             "organization": (request.GET.get("organization") or "").strip(),
             "warehouse": (request.GET.get("warehouse") or "").strip(),
             "price_type": (request.GET.get("price_type") or "").strip(),
             "product": product,
         }
 
-        # The grouped report is computed only once a product is chosen (fast — the
-        # code column is indexed) or «по всем товарам» is explicitly ticked. So just
-        # opening this page no longer runs the heavy all-products aggregation that
-        # used to make the admin hang.
-        should_run = bool(product) or all_products
+        # The grouped report runs once a product is chosen (fast — indexed code), when
+        # «по всем товарам» is ticked, or for the by-year view (served instantly from the
+        # pre-aggregated summary). Just opening the page no longer runs the heavy
+        # all-products aggregation that used to make the admin hang.
+        should_run = bool(product) or all_products or group_by == "year"
 
         if request.GET.get("format") == "xlsx":
             if not should_run:
@@ -654,9 +657,11 @@ class ProfitEntryAdmin(admin.ModelAdmin):
             "group_by": group_by,
             "group_by_options": [(key, GROUP_BY[key]["label"]) for key in GROUP_BY_ORDER],
             "filter_options": filter_options(),
+            "years": summary_years(),
             "filters": {
                 "date_from": request.GET.get("date_from") or "",
                 "date_to": request.GET.get("date_to") or "",
+                "year": filters["year"],
                 "organization": filters["organization"],
                 "warehouse": filters["warehouse"],
                 "price_type": filters["price_type"],
