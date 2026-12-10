@@ -17,6 +17,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from .cogs_assembly import (
+    KITTING,
     OPENING,
     RECEIPT,
     RETURN_COMM,
@@ -28,6 +29,7 @@ from .cogs_assembly import (
     assemble_inbound,
     assemble_outbound,
     correction_deltas,
+    kitting_for_code,
     sales_correction_deltas,
 )
 from .costing import Draw, Lot, run_fifo
@@ -42,6 +44,7 @@ DOC_LABELS = {
     SALE: "Продажа",
     STOCKOUT: "Списание (склад)",
     WRITEOFF: "Списание на расходы",
+    KITTING: "Комплектация",
 }
 
 
@@ -52,6 +55,8 @@ def _inbound_ref(r):
         return f"Оприходование {r.number}"
     if r.source == RETURN_COMM:
         return f"Возврат от комиссионера {r.number}"
+    if r.source == KITTING:
+        return f"{r.operation_type or 'Комплектация'} {r.number}".strip()
     return "Ввод начальных остатков"
 
 
@@ -60,12 +65,16 @@ def _outbound_ref(r):
         return f"Продажа {r.number}"
     if r.source == STOCKOUT:
         return f"Списание {r.number}"
+    if r.source == KITTING:
+        return f"Комплектация {r.number}"
     return f"Списание на расходы {r.number}"
 
 
 def _doc_label(r):
     if r.source == RECEIPT:
         return r.operation_type or "Поступление"
+    if r.source == KITTING and getattr(r, "operation_type", ""):
+        return f"Комплектация ({r.operation_type})"
     return DOC_LABELS.get(r.source, r.source)
 
 
@@ -131,6 +140,15 @@ def build_product_ledger(code):
     sales_corr = sales_correction_deltas(code=code)
     outbound, _no_code = assemble_outbound(code=code, sales_corr=sales_corr)
 
+    # Kitting «Комплектация запасов»: produced lots (cost from the last compute_cogs
+    # run) and the code's consumption by kitting. Merge + re-sort only when present,
+    # so a product untouched by kitting is byte-for-byte unchanged.
+    k_in, k_out = kitting_for_code(code)
+    if k_in:
+        inbound = sorted(inbound + k_in, key=lambda r: r.sortkey)
+    if k_out:
+        outbound = sorted(outbound + k_out, key=lambda r: r.sortkey)
+
     lots = [
         Lot(code=r.code, date=r.date, rank=i, qty=r.qty, cost=r.cost, ref=_inbound_ref(r))
         for i, r in enumerate(inbound)
@@ -190,6 +208,9 @@ def build_product_ledger(code):
     surplus_val = sum((r.cost for r in inbound if r.source == STOCKIN), Decimal("0"))
     retcomm_qty = sum((r.qty for r in inbound if r.source == RETURN_COMM), Decimal("0"))
     retcomm_val = sum((r.cost for r in inbound if r.source == RETURN_COMM), Decimal("0"))
+    kitting_in_qty = sum((r.qty for r in inbound if r.source == KITTING), Decimal("0"))
+    kitting_in_val = sum((r.cost for r in inbound if r.source == KITTING), Decimal("0"))
+    kitting_out_qty = sum((r.qty for r in outbound if r.source == KITTING), Decimal("0"))
     writeoff_qty = sum((r.qty for r in outbound if not r.is_sale), Decimal("0"))
     revenue = sum((r.revenue for r in sales.values()), Decimal("0"))
     sales_corr_qty = sum((r.corr_qty for r in sales.values()), Decimal("0"))
@@ -200,8 +221,10 @@ def build_product_ledger(code):
         "purchase_qty": purchase_qty, "purchase_val": purchase_val,
         "surplus_qty": surplus_qty, "surplus_val": surplus_val,
         "retcomm_qty": retcomm_qty, "retcomm_val": retcomm_val,
-        "in_qty": opening_qty + purchase_qty + surplus_qty + retcomm_qty,
-        "in_val": opening_val + purchase_val + surplus_val + retcomm_val,
+        "kitting_in_qty": kitting_in_qty, "kitting_in_val": kitting_in_val,
+        "kitting_out_qty": kitting_out_qty,
+        "in_qty": opening_qty + purchase_qty + surplus_qty + retcomm_qty + kitting_in_qty,
+        "in_val": opening_val + purchase_val + surplus_val + retcomm_val + kitting_in_val,
         "sale_lines": stats.sale_lines, "sold_qty": sum((r.qty for r in sales.values()), Decimal("0")),
         "sales_corr_qty": sales_corr_qty, "sales_corr_sum": sales_corr_sum,
         "revenue": revenue, "cogs": stats.sale_cogs, "profit": revenue - stats.sale_cogs,

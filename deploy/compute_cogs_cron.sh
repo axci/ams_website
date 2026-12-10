@@ -3,7 +3,8 @@
 # cost/revenue mirrors. This is a DB-only step — it reads NO 1C feed — so unlike the
 # sync_*_cron.sh scripts it needs only the database, not the office LAN. It MUST run
 # AFTER the data syncs (receipts / addexpenses / stock / transfer / receiptcorr /
-# sales) have populated the target database, because FIFO replays every movement.
+# kitting / sales) have populated the target database, because FIFO replays every
+# movement.
 #
 # It reuses the same per-schedule config as the ERP sync — deploy/sync_erp.env
 # (gitignored) — for the SSH tunnel to the VPS Postgres and DATABASE_URL (pointed at

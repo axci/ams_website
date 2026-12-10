@@ -107,6 +107,43 @@ class Draw:
     ref: str = ""  # source-document label, for the per-product cost-audit trace
 
 
+@dataclass(frozen=True)
+class Transform:
+    """A kitting transformation «Комплектация запасов» at a point in time: consume
+    ``consume`` (a tuple of ``(code, qty)``) from stock by FIFO and create
+    ``produce`` (a tuple of ``(code, qty)``), splitting the **exact** consumed cost
+    across the produced lots in proportion to their quantity — so inventory value is
+    conserved through the transformation. «Сборка» consumes the components and
+    produces the kit; «Разборка» consumes the kit and produces the components.
+
+    ``rank`` breaks same-date ties. In the replay a transform is applied AFTER that
+    day's inbound lots (so components/kits received the same day are available) and
+    BEFORE that day's outbound draws (so a kit built today can be sold today)."""
+
+    date: _date
+    rank: int
+    consume: tuple   # ((code, qty), …) drawn by FIFO
+    produce: tuple   # ((code, qty), …) created from the consumed cost
+    ref: str = ""
+    is_assembly: bool = True
+
+
+@dataclass
+class ProducedLot:
+    """A lot created by a :class:`Transform` (the kit for «Сборка», a component for
+    «Разборка») with the cost the FIFO replay assigned it. ``compute_cogs``
+    materializes these so the per-product cost-audit can replay a single code
+    without re-running every other code's kitting."""
+
+    code: str
+    date: _date
+    rank: int
+    qty: Decimal
+    cost: Decimal
+    ref: str = ""
+    is_assembly: bool = True
+
+
 @dataclass
 class CostResult:
     """FIFO outcome for one sale line. ``cogs`` covers ``costed_qty`` only; a
@@ -127,6 +164,10 @@ class FifoStats:
     writeoff_moves: int = 0
     writeoff_cost: Decimal = Decimal("0.00")
     writeoff_shortfall_qty: Decimal = Decimal("0")
+    transforms: int = 0
+    assembled_lots: int = 0
+    assembled_cost: Decimal = Decimal("0.00")
+    transform_shortfall_qty: Decimal = Decimal("0")
     lots: int = 0
     codes: int = 0
     leftover_qty: Decimal = Decimal("0")
@@ -177,23 +218,63 @@ def _queue_balance(q):
     return qty, cost.quantize(CENTS, ROUND_HALF_UP)
 
 
-def run_fifo(lots, draws, trace=None):
-    """Replay ``lots`` (inbound) and ``draws`` (outbound) per code in date order.
+def _consume_fifo(q, need, want_trace):
+    """Draw ``need`` units from FIFO queue ``q`` (a deque of ``[qty, unit_cost, ref,
+    date]``, or ``None``/empty). Returns ``(cost, costed_qty, shortfall, consumed)``;
+    ``consumed`` is a list of :class:`TraceConsume` when ``want_trace`` else ``[]``.
+    ``cost`` is NOT quantized (callers round). Mutates ``q`` in place."""
+    need = _dec(need)
+    cost = Decimal("0")
+    costed = Decimal("0")
+    consumed = []
+    while need > 0 and q:
+        front = q[0]
+        take = front[0] if front[0] < need else need
+        cost += take * front[1]
+        costed += take
+        if want_trace:
+            consumed.append(TraceConsume(
+                lot_ref=front[2], lot_date=front[3], qty=take, unit_cost=front[1],
+                cost=(take * front[1]).quantize(CENTS, ROUND_HALF_UP),
+            ))
+        front[0] -= take
+        need -= take
+        if front[0] <= 0:
+            q.popleft()
+    shortfall = need if need > 0 else Decimal("0")
+    return cost, costed, shortfall, consumed
+
+
+def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None):
+    """Replay ``lots`` (inbound), ``transforms`` (kitting) and ``draws`` (outbound)
+    per code in date order.
 
     Returns ``(results, stats)`` where ``results`` maps each sale draw's ``uid``
     to a :class:`CostResult`, and ``stats`` is a :class:`FifoStats` summary.
     Inputs are not mutated.
 
+    ``transforms`` (a sequence of :class:`Transform`) are kitting «Комплектация
+    запасов» moves: each consumes some codes by FIFO and produces others, carrying
+    the exact consumed cost across so a built kit gets a real cost instead of a
+    shortfall. On a given day they apply after inbound lots and before outbound
+    draws. Default empty — the plain cost/ledger paths pass none.
+
     If ``trace`` is a list, a :class:`TraceEvent` is appended for every movement
     (in processing order), recording the lots each draw consumed and the acting
     code's running balance — this powers the per-product cost-audit report.
-    Passing no ``trace`` (the default) leaves the behaviour and return value
-    exactly as the costing path uses them.
+    If ``produced_out`` is a list, a :class:`ProducedLot` is appended for every lot
+    a transform creates (with the cost the replay assigned it) — ``compute_cogs``
+    materializes these for the single-code audit path.
+    Passing none of the optional args leaves the behaviour and return value exactly
+    as the plain costing path uses them.
     """
     # One ordered event stream: phase 0 = inbound (applied first on a given day),
-    # phase 1 = outbound. Sort is total and deterministic via (date, phase, rank).
+    # phase 1 = kitting transform, phase 2 = outbound. Total, deterministic order
+    # via (date, phase, rank); ranks need only be unique within their own phase.
+    want_trace = trace is not None
     events = [(lot.date, 0, lot.rank, lot) for lot in lots]
-    events += [(dr.date, 1, dr.rank, dr) for dr in draws]
+    events += [(tf.date, 1, tf.rank, tf) for tf in transforms]
+    events += [(dr.date, 2, dr.rank, dr) for dr in draws]
     events.sort(key=lambda e: (e[0], e[1], e[2]))
 
     queues = {}  # code -> deque of [qty_remaining, unit_cost, ref, date]
@@ -206,7 +287,7 @@ def run_fifo(lots, draws, trace=None):
                 queues.setdefault(obj.code, deque()).append(
                     [obj.qty, obj.unit_cost, obj.ref, obj.date]
                 )
-            if trace is not None:
+            if want_trace:
                 bq, bc = _queue_balance(queues.get(obj.code))
                 trace.append(TraceEvent(
                     kind="in", date=obj.date, rank=rank, code=obj.code, ref=obj.ref,
@@ -214,27 +295,46 @@ def run_fifo(lots, draws, trace=None):
                     bal_qty=bq, bal_cost=bc,
                 ))
             continue
-        # outbound draw — consume FIFO
-        need = obj.qty
-        cost = Decimal("0")
-        costed = Decimal("0")
-        consumed = []
-        q = queues.get(obj.code)
-        while need > 0 and q:
-            front = q[0]
-            take = front[0] if front[0] < need else need
-            cost += take * front[1]
-            costed += take
-            if trace is not None:
-                consumed.append(TraceConsume(
-                    lot_ref=front[2], lot_date=front[3], qty=take, unit_cost=front[1],
-                    cost=(take * front[1]).quantize(CENTS, ROUND_HALF_UP),
-                ))
-            front[0] -= take
-            need -= take
-            if front[0] <= 0:
-                q.popleft()
-        shortfall = need if need > 0 else Decimal("0")
+        if phase == 1:  # kitting transform — consume codes by FIFO, then produce
+            stats.transforms += 1
+            total_cost = Decimal("0")
+            for ccode, cqty in obj.consume:
+                cost, _costed, shortfall, consumed = _consume_fifo(
+                    queues.get(ccode), cqty, want_trace)
+                total_cost += cost
+                stats.transform_shortfall_qty += shortfall
+                if want_trace:
+                    bq, bc = _queue_balance(queues.get(ccode))
+                    trace.append(TraceEvent(
+                        kind="out", date=obj.date, rank=rank, code=ccode, ref=obj.ref,
+                        qty_out=_dec(cqty), is_sale=False,
+                        cogs=cost.quantize(CENTS, ROUND_HALF_UP), shortfall=shortfall,
+                        consumed=consumed, bal_qty=bq, bal_cost=bc,
+                    ))
+            produce = [(pc, _dec(pq)) for pc, pq in obj.produce if _dec(pq) > 0]
+            splits = allocate(total_cost, [pq for _pc, pq in produce])
+            for (pcode, pqty), pcost in zip(produce, splits):
+                unit = pcost / pqty if pqty else Decimal("0")
+                queues.setdefault(pcode, deque()).append([pqty, unit, obj.ref, obj.date])
+                stats.assembled_lots += 1
+                stats.assembled_cost += pcost
+                if produced_out is not None:
+                    produced_out.append(ProducedLot(
+                        code=pcode, date=obj.date, rank=rank, qty=pqty,
+                        cost=pcost.quantize(CENTS, ROUND_HALF_UP), ref=obj.ref,
+                        is_assembly=obj.is_assembly,
+                    ))
+                if want_trace:
+                    bq, bc = _queue_balance(queues.get(pcode))
+                    trace.append(TraceEvent(
+                        kind="in", date=obj.date, rank=rank, code=pcode, ref=obj.ref,
+                        qty_in=pqty, cost_in=pcost.quantize(CENTS, ROUND_HALF_UP),
+                        unit_in=unit, bal_qty=bq, bal_cost=bc,
+                    ))
+            continue
+        # phase 2: outbound draw — consume FIFO
+        cost, costed, shortfall, consumed = _consume_fifo(
+            queues.get(obj.code), obj.qty, want_trace)
         cost = cost.quantize(CENTS, ROUND_HALF_UP)
         if obj.is_sale:
             results[obj.uid] = CostResult(cogs=cost, costed_qty=costed, shortfall_qty=shortfall)
@@ -245,7 +345,7 @@ def run_fifo(lots, draws, trace=None):
             stats.writeoff_moves += 1
             stats.writeoff_cost += cost
             stats.writeoff_shortfall_qty += shortfall
-        if trace is not None:
+        if want_trace:
             bq, bc = _queue_balance(queues.get(obj.code))
             trace.append(TraceEvent(
                 kind="out", date=obj.date, rank=rank, code=obj.code, ref=obj.ref,

@@ -207,6 +207,13 @@ OPENINGBALANCE_1C = {
     "TIMEOUT": int(os.environ.get("OPENINGBALANCE_1C_TIMEOUT", "180") or "180"),
 }
 
+KITTING_1C = {
+    "URL": os.environ.get("KITTING_1C_URL", ""),
+    "USER": os.environ.get("KITTING_1C_USER", "") or os.environ.get("ERP_USER", ""),
+    "PASSWORD": os.environ.get("KITTING_1C_PASSWORD", "") or os.environ.get("ERP_PASSWORD", ""),
+    "TIMEOUT": int(os.environ.get("KITTING_1C_TIMEOUT", "180") or "180"),
+}
+
 # Email order import — the `import_email_orders` command polls this IMAP mailbox
 # and, per source profile, turns client order spreadsheets into pending Orders
 # (see orders/email_import.py). Client-specific config (folders, senders, maps)

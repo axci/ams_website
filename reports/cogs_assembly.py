@@ -23,10 +23,13 @@ from dataclasses import dataclass, field
 from datetime import date as _date
 from decimal import Decimal
 
-from .costing import allocate
+from .costing import Transform, allocate
 from .models import (
     AddExpense,
     AddExpenseLine,
+    Kitting,
+    KittingLine,
+    KittingLotCost,
     OpeningBalanceLine,
     Receipt,
     ReceiptCorrection,
@@ -67,6 +70,7 @@ STOCKIN = "stockin"
 SALE = "sale"
 STOCKOUT = "stockout"
 WRITEOFF = "writeoff"
+KITTING = "kitting"
 
 CHUNK = 5000
 
@@ -453,3 +457,85 @@ def assemble_outbound(code=None, sales_corr=None):
 
     records.sort(key=lambda r: r.sortkey)
     return records, sale_no_code
+
+
+# ---- kitting «Комплектация запасов» ----------------------------------------
+
+def assemble_transforms():
+    """Build the kitting :class:`~reports.costing.Transform`s for the FULL FIFO
+    replay, ordered by (date, document-number) and ranked by that order. «Сборка»
+    consumes the ``items`` components and produces the kit (document level); «Разборка»
+    consumes the kit and produces the components. ``compute_cogs`` replays these
+    between inbound lots and outbound draws so a built kit gets the exact FIFO cost of
+    the components consumed to make it. The per-product audit does NOT use these — it
+    reads the materialized lot costs via :func:`kitting_for_code`."""
+    docs = list(Kitting.objects.values(
+        "id", "number", "date", "operation_type", "kit_code", "kit_quantity",
+    ))
+    lines_by_doc = defaultdict(list)
+    for row in KittingLine.objects.values("document_id", "code", "quantity").iterator(chunk_size=CHUNK):
+        q = _dec(row["quantity"])
+        if row["code"] and q > 0:
+            lines_by_doc[row["document_id"]].append((row["code"], q))
+
+    docs.sort(key=lambda d: (d["date"], d["number"], d["id"]))
+    transforms = []
+    for rank, d in enumerate(docs):
+        comps = tuple(lines_by_doc.get(d["id"], ()))
+        kit = (d["kit_code"], _dec(d["kit_quantity"]))
+        is_assembly = d["operation_type"] == Kitting.ASSEMBLY
+        consume, produce = ((comps, (kit,)) if is_assembly else ((kit,), comps))
+        if not comps or not kit[0] or kit[1] <= 0:
+            continue  # need a valid kit and at least one component on both sides
+        label = ("Сборка" if is_assembly else "Разборка") + f" {d['number']}"
+        transforms.append(Transform(
+            date=d["date"], rank=rank, consume=tuple(consume), produce=tuple(produce),
+            ref=label, is_assembly=is_assembly,
+        ))
+    return transforms
+
+
+def kitting_for_code(code):
+    """Return ``(inbound, outbound)`` kitting movements for ONE product, for the
+    per-product cost-audit. Inbound = lots this code was produced as, taken from the
+    materialized :class:`~reports.models.KittingLotCost` (the cost the full replay
+    assigned). Outbound = write-offs where this code was consumed by a kitting
+    document (a component of a «Сборка», or the kit of a «Разборка»), costed from the
+    code's own lots like any write-off. The sub-order places a produced lot after the
+    day's receipts and a consumption before the day's sales — matching the full run's
+    inbound → transform → outbound ordering. Empty until ``compute_cogs`` has run."""
+    inbound, outbound = [], []
+    for row in KittingLotCost.objects.filter(code=code).values(
+        "number", "date", "is_assembly", "quantity", "cost",
+    ).iterator(chunk_size=CHUNK):
+        label = "Сборка" if row["is_assembly"] else "Разборка"
+        inbound.append(InboundRecord(
+            sortkey=(row["date"], 2, row["number"], code), code=code, date=row["date"],
+            number=row["number"], source=KITTING, qty=_dec(row["quantity"]),
+            cost=_dec(row["cost"]), base=_dec(row["cost"]), operation_type=label,
+        ))
+
+    comp_qs = KittingLine.objects.filter(
+        code=code, document__operation_type=Kitting.ASSEMBLY,
+    ).values("document__number", "document__date", "quantity")
+    for row in comp_qs.iterator(chunk_size=CHUNK):
+        qty = _dec(row["quantity"])
+        if qty > 0:
+            outbound.append(OutboundRecord(
+                sortkey=(row["document__date"], -1, row["document__number"], code),
+                code=code, date=row["document__date"], number=row["document__number"],
+                source=KITTING, qty=qty, is_sale=False,
+            ))
+
+    kit_qs = Kitting.objects.filter(
+        kit_code=code, operation_type=Kitting.DISASSEMBLY,
+    ).values("number", "date", "kit_quantity")
+    for row in kit_qs.iterator(chunk_size=CHUNK):
+        qty = _dec(row["kit_quantity"])
+        if qty > 0:
+            outbound.append(OutboundRecord(
+                sortkey=(row["date"], -1, row["number"], code),
+                code=code, date=row["date"], number=row["number"],
+                source=KITTING, qty=qty, is_sale=False,
+            ))
+    return inbound, outbound

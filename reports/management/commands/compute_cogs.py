@@ -41,11 +41,12 @@ from reports.cogs_assembly import (
     addexpense_freight,
     assemble_inbound,
     assemble_outbound,
+    assemble_transforms,
     correction_deltas,
     sales_correction_deltas,
 )
 from reports.costing import CostResult, Draw, Lot, run_fifo
-from reports.models import ProfitEntry, ProfitProductYear
+from reports.models import KittingLotCost, ProfitEntry, ProfitProductYear
 from reports.profit_report import summarize_entries_by_code_year
 
 
@@ -81,7 +82,14 @@ class Command(BaseCommand):
                 code=r.code, date=r.date, rank=i, qty=r.qty, is_sale=r.is_sale, uid=uid,
             ))
 
-        results, stats = run_fifo(lots, draws)
+        # Kitting «Комплектация запасов»: build/break kits between inbound and
+        # outbound. A built kit takes the exact FIFO cost of the components consumed,
+        # so its later sales are costed instead of flagged as shortfall. The lots
+        # these produce (with their replay-assigned cost) are captured in `produced`
+        # and materialized so the per-product audit can replay a single code.
+        transforms = assemble_transforms()
+        produced = []
+        results, stats = run_fifo(lots, draws, transforms=transforms, produced_out=produced)
 
         revenue_total = sum((r.revenue for r in sales), Decimal("0"))
         corr_sales = sum(1 for r in sales if r.corr_qty or r.corr_sum)
@@ -97,6 +105,12 @@ class Command(BaseCommand):
             f"(без партии {stats.writeoff_shortfall_qty} ед.); "
             f"остаток на складе {stats.leftover_qty} ед. на {stats.leftover_cost}."
         )
+        if stats.transforms:
+            self.stdout.write(
+                f"Комплектация запасов: {stats.transforms} документов, "
+                f"собрано/разобрано {stats.assembled_lots} партий на {stats.assembled_cost} "
+                f"(компонентов не хватило на {stats.transform_shortfall_qty} ед.)."
+            )
         if corr_sales:
             self.stdout.write(
                 f"Корректировки реализации: учтено в {corr_sales} продажах "
@@ -138,12 +152,23 @@ class Command(BaseCommand):
         # rows just computed, so it always agrees with ProfitEntry).
         summary = summarize_entries_by_code_year(entries, now)
 
+        # Materialize the kitting-produced lot costs for the single-code audit path.
+        lot_costs = [
+            KittingLotCost(
+                code=p.code, number=(p.ref.split()[-1] if p.ref else ""), date=p.date,
+                is_assembly=p.is_assembly, quantity=p.qty, cost=p.cost, computed_at=now,
+            )
+            for p in produced
+        ]
+
         with transaction.atomic():
             deleted = ProfitEntry.objects.all().delete()[0]
             ProfitEntry.objects.bulk_create(entries, batch_size=1000)
             ProfitProductYear.objects.all().delete()
             ProfitProductYear.objects.bulk_create(summary, batch_size=1000)
+            KittingLotCost.objects.all().delete()
+            KittingLotCost.objects.bulk_create(lot_costs, batch_size=1000)
         self.stdout.write(self.style.SUCCESS(
-            f"Готово: удалено {deleted} старых строк, записано {len(entries)} строк прибыли "
-            f"и {len(summary)} строк сводки (товар × год)."
+            f"Готово: удалено {deleted} старых строк, записано {len(entries)} строк прибыли, "
+            f"{len(summary)} строк сводки (товар × год) и {len(lot_costs)} партий комплектации."
         ))

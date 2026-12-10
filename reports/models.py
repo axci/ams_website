@@ -766,6 +766,112 @@ class OpeningBalanceLine(models.Model):
         return f"{self.product}: {self.quantity} = {self.line_sum}"
 
 
+class Kitting(models.Model):
+    """A stock-kitting document «Комплектация запасов» from 1С (``sync_kitting``).
+    Two ``operationType``s share the feed: «Сборка» (assembly — the ``items``
+    components are consumed to build ``kit_quantity`` of the result product
+    ``kit_code``/``kit_product``) and «Разборка» (disassembly — the result product
+    is consumed and the ``items`` come back). The document level holds the KIT
+    (result) product; ``items`` (:class:`KittingLine`) are the components.
+
+    The feed carries only code/product/quantity (no price/sum, like transfers), so
+    the assembled kit's cost = the FIFO cost of the consumed components, computed in
+    the report (and the reverse for a disassembly). This matters for correct COGS:
+    kits are sold but never purchased (built here), and the components must leave
+    stock when consumed. ``(number, date)`` is unique in the feed but ``number``
+    alone is not, so the sync does a full refresh.
+    """
+
+    ASSEMBLY = "Сборка"
+    DISASSEMBLY = "Разборка"
+
+    operation_type = models.CharField(
+        "вид операции", max_length=64, blank=True, default="", db_index=True,
+        help_text="«Сборка» (комплектация) или «Разборка» (разкомплектация).",
+    )
+    number = models.CharField("номер", max_length=32, db_index=True)
+    date = models.DateField("дата", db_index=True)
+    comment = models.TextField("комментарий", blank=True, default="")
+    organization = models.CharField("организация", max_length=128, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    kit_code = models.CharField(
+        "код комплекта", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры собираемого/разбираемого комплекта (результат).",
+    )
+    kit_product = models.CharField("комплект (номенклатура)", max_length=255, blank=True, default="")
+    kit_quantity = models.DecimalField("количество комплекта", max_digits=15, decimal_places=3, default=0)
+    synced_at = models.DateTimeField("обновлено синхронизацией", auto_now=True)
+
+    class Meta:
+        verbose_name = "комплектация запасов"
+        verbose_name_plural = "Комплектация запасов"
+        ordering = ["-date", "-number"]
+        indexes = [
+            models.Index(fields=["operation_type", "date"]),
+            models.Index(fields=["kit_code", "date"]),
+        ]
+
+    def __str__(self):
+        return f"{self.operation_type} {self.number} от {self.date}"
+
+    @property
+    def is_assembly(self):
+        """True for «Сборка» — components consumed, kit produced (reverse for «Разборка»)."""
+        return self.operation_type == self.ASSEMBLY
+
+
+class KittingLine(models.Model):
+    """One component line of a :class:`Kitting` document (code/product/quantity +
+    warehouse). No value in the feed; ``code`` ties the component to its FIFO lots
+    so an assembly can be costed from its components (and a disassembly valued back)."""
+
+    document = models.ForeignKey(
+        Kitting, on_delete=models.CASCADE, related_name="lines", verbose_name="документ",
+    )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры компонента.",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    warehouse = models.CharField("склад", max_length=128, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+
+    class Meta:
+        verbose_name = "строка комплектации"
+        verbose_name_plural = "строки комплектации"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.product}: {self.quantity}"
+
+
+class KittingLotCost(models.Model):
+    """A FIFO lot produced by a kitting document with the cost the ``compute_cogs``
+    replay assigned it — the assembled kit for «Сборка», each returned component for
+    «Разборка». Materialized on every ``compute_cogs`` run (full refresh) so the
+    per-product cost-audit can replay a single ``code`` using these lots, without
+    re-running the whole kitting chain (a kit's cost depends on its components). One
+    row per produced ``code`` per document; the consumption side is read straight
+    from [[Kitting]] / its lines."""
+
+    code = models.CharField("код (результат)", max_length=32, db_index=True)
+    number = models.CharField("номер документа", max_length=32, blank=True, default="")
+    date = models.DateField("дата", db_index=True)
+    is_assembly = models.BooleanField("сборка", default=True)
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    cost = models.DecimalField("себестоимость", max_digits=18, decimal_places=2, default=0)
+    computed_at = models.DateTimeField("рассчитано")
+
+    class Meta:
+        verbose_name = "себестоимость комплектации"
+        verbose_name_plural = "Себестоимость комплектации"
+        ordering = ["date", "number", "code"]
+        indexes = [models.Index(fields=["code", "date"])]
+
+    def __str__(self):
+        return f"{self.code}: {self.quantity} = {self.cost} ({self.number})"
+
+
 class ProfitEntry(models.Model):
     """One costed sale line — the materialized profit report, produced by the
     ``compute_cogs`` command (the FIFO engine in :mod:`reports.costing`).

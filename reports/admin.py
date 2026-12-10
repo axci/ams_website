@@ -28,6 +28,8 @@ from .models import (
     AddExpenseLine,
     CashflowArticleMapping,
     CashflowDocument,
+    Kitting,
+    KittingLine,
     OpeningBalance,
     OpeningBalanceLine,
     ProfitEntry,
@@ -337,6 +339,50 @@ class TransferAdmin(admin.ModelAdmin):
     def short_comment(self, obj):
         c = obj.comment or ""
         return (c[:60] + "…") if len(c) > 60 else c
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class KittingLineInline(admin.TabularInline):
+    model = KittingLine
+    extra = 0
+    can_delete = False
+    fields = ("code", "product", "quantity", "warehouse")
+    readonly_fields = fields
+    ordering = ("id",)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(Kitting)
+class KittingAdmin(admin.ModelAdmin):
+    """Stock-kitting «Комплектация запасов» synced from 1С — «Сборка» (assembly) and
+    «Разборка» (disassembly). Read-only: the `sync_kitting` command owns the rows. The
+    kit (result) product is on the document; the inline lists the components."""
+
+    date_hierarchy = "date"
+    list_display = ("date", "number", "operation_type", "kit_code", "kit_product",
+                    "kit_quantity", "lines_count", "warehouse")
+    list_filter = ("operation_type", "warehouse", "organization", "date")
+    search_fields = ("number", "kit_code", "kit_product", "comment",
+                     "lines__code", "lines__product")
+    ordering = ("-date", "-number")
+    inlines = [KittingLineInline]
+    readonly_fields = ("operation_type", "number", "date", "comment", "organization",
+                       "warehouse", "kit_code", "kit_product", "kit_quantity", "synced_at")
+
+    def get_queryset(self, request):
+        # distinct=True: the lines__code / lines__product search joins `lines`.
+        return super().get_queryset(request).annotate(_lines=Count("lines", distinct=True))
+
+    @admin.display(description="компонентов", ordering="_lines")
+    def lines_count(self, obj):
+        return obj._lines
 
     def has_add_permission(self, request):
         return False
