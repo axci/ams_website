@@ -619,11 +619,18 @@ class ProfitEntryAdmin(admin.ModelAdmin):
             "product": product,
         }
 
-        # The grouped report runs once a product is chosen (fast — indexed code), when
-        # «по всем товарам» is ticked, or for the by-year view (served instantly from the
-        # pre-aggregated summary). Just opening the page no longer runs the heavy
-        # all-products aggregation that used to make the admin hang.
-        should_run = bool(product) or all_products or group_by == "year"
+        # The grouped report runs once the user gives any criterion: a product (fast —
+        # indexed code), the by-year view (served from the pre-aggregated summary), «по
+        # всем товарам», or any narrowing filter — a period / organization / warehouse /
+        # price type (a date range is bounded by the indexed sale_date, and is never
+        # heavier than the «по всем товарам» scan it already allows). Only a completely
+        # empty form shows just the form + a hint, so the bare page no longer runs the
+        # whole-table aggregation that used to make the admin hang.
+        has_filter = any((
+            filters["date_from"], filters["date_to"], filters["year"],
+            filters["organization"], filters["warehouse"], filters["price_type"],
+        ))
+        should_run = bool(product) or all_products or group_by == "year" or has_filter
 
         if request.GET.get("format") == "xlsx":
             if not should_run:
