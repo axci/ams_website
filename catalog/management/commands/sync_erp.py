@@ -20,6 +20,9 @@ Configuration (CLI args override environment variables)::
     ERP_PRODUCTS_URL   --url        e.g. http://192.168.0.10/UNF3/hs/test/products
     ERP_USER           --user       basic-auth user
     ERP_PASSWORD       --password   basic-auth password
+    ONEC_HOST                       optional: swap the URL's host to run off the
+                                    office LAN, e.g. http://46.181.248.12:60497
+                                    (ignored when --url is given). See ams/onec.py.
 
 Examples::
 
@@ -38,6 +41,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 from django.db.utils import OperationalError
 
+from ams.onec import apply_host
 from catalog.models import PriceType, Product, ProductPrice
 from warehouses.models import Stock, Warehouse
 
@@ -76,7 +80,7 @@ class Command(BaseCommand):
     help = "Update product prices and stock from the 1C (УНФ) products service."
 
     def add_arguments(self, parser):
-        parser.add_argument("--url", default=os.environ.get("ERP_PRODUCTS_URL"))
+        parser.add_argument("--url", default=apply_host(os.environ.get("ERP_PRODUCTS_URL")))
         parser.add_argument("--user", default=os.environ.get("ERP_USER"))
         parser.add_argument("--password", default=os.environ.get("ERP_PASSWORD"))
         parser.add_argument(

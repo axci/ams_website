@@ -13,6 +13,9 @@ Configuration (CLI args override environment variables)::
     ERP_DEBTS_URL   --url        e.g. http://192.168.0.10/UNF3/hs/test/debts
     ERP_USER        --user       basic-auth user
     ERP_PASSWORD    --password   basic-auth password
+    ONEC_HOST                    optional: swap the URL's host to run off the office
+                                 LAN, e.g. http://46.181.248.12:60497 (ignored when
+                                 --url is given). See ams/onec.py.
 """
 
 import base64
@@ -26,6 +29,7 @@ from django.db import connection, transaction
 from django.db.utils import OperationalError
 
 from accounts.models import Company
+from ams.onec import apply_host
 
 CENTS = Decimal("0.01")
 
@@ -34,7 +38,7 @@ class Command(BaseCommand):
     help = "Update Company debt from the 1C (УНФ) debts service (match by code)."
 
     def add_arguments(self, parser):
-        parser.add_argument("--url", default=os.environ.get("ERP_DEBTS_URL"))
+        parser.add_argument("--url", default=apply_host(os.environ.get("ERP_DEBTS_URL")))
         parser.add_argument("--user", default=os.environ.get("ERP_USER"))
         parser.add_argument("--password", default=os.environ.get("ERP_PASSWORD"))
         parser.add_argument(

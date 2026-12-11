@@ -1,7 +1,14 @@
 #!/bin/sh
 # Scheduled 1C (УНФ) sync. Runs the product sync (sync_erp) and the debt sync
-# (sync_debts) and appends a timestamped log. Must run on a machine on the
-# office LAN (the one that can reach the 1C service); the cloud cannot.
+# (sync_debts) and appends a timestamped log. Must run on a machine that can reach
+# the 1C service: the office LAN (http://192.168.0.10) by default, or anywhere via
+# the public address by setting ONEC_HOST (see below); the cloud cannot.
+#
+# Run from home (or any network off the office LAN) by pointing every 1C feed at the
+# public address for this one run — the office default is used when it is unset:
+#   ONEC_HOST=http://46.181.248.12:60497 ./deploy/sync_erp_cron.sh
+# (Applies to the other sync_*_cron.sh wrappers too. ONEC_HOST swaps only the
+# scheme/host/port, keeping each feed's path — see ams/onec.py.)
 #
 # Schedule it at 08/10/12/14/16 every day, e.g. via crontab:
 #   0 8,10,12,14,16 * * * /full/path/to/deploy/sync_erp_cron.sh

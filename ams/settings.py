@@ -214,6 +214,21 @@ KITTING_1C = {
     "TIMEOUT": int(os.environ.get("KITTING_1C_TIMEOUT", "180") or "180"),
 }
 
+# Run the 1С syncs from outside the office LAN: when ONEC_HOST is set (e.g. the
+# public address ONEC_HOST=http://46.181.248.12:60497) it replaces the scheme/host/
+# port of every 1С feed URL above, keeping each feed's path. Unset ⇒ the office-LAN
+# URLs as written. The sync_erp / sync_debts commands honour ONEC_HOST too, so one
+# variable switches the whole set (see ams/onec.py; set it in the shell for a one-off
+# run, or in deploy/sync_erp.env which every sync_*_cron.sh sources).
+from ams.onec import apply_host as _apply_onec_host  # noqa: E402
+
+for _onec_cfg in (
+    CASHFLOW_1C, RECEIPTS_1C, ADDEXPENSES_1C, STOCKIN_1C, STOCKOUT_1C,
+    TRANSFER_1C, RECEIPTCORR_1C, SALES_1C, SALESCORR_1C, OPENINGBALANCE_1C,
+    KITTING_1C,
+):
+    _onec_cfg["URL"] = _apply_onec_host(_onec_cfg["URL"])
+
 # Email order import — the `import_email_orders` command polls this IMAP mailbox
 # and, per source profile, turns client order spreadsheets into pending Orders
 # (see orders/email_import.py). Client-specific config (folders, senders, maps)
