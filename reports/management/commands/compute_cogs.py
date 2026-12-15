@@ -43,6 +43,7 @@ from reports.cogs_assembly import (
     assemble_outbound,
     assemble_transforms,
     correction_deltas,
+    orphan_sales_corrections,
     sales_correction_deltas,
 )
 from reports.costing import CostResult, Draw, Lot, run_fifo
@@ -62,15 +63,18 @@ class Command(BaseCommand):
     def handle(self, *args, **opts):
         freight, orphan_freight = addexpense_freight()
         corr = correction_deltas()
+        orphan_corr = orphan_sales_corrections()
 
-        inbound = assemble_inbound(freight, corr)
+        inbound = assemble_inbound(freight, corr, orphan_corr=orphan_corr)
         lots = [
             Lot(code=r.code, date=r.date, rank=i, qty=r.qty, cost=r.cost)
             for i, r in enumerate(inbound)
         ]
 
         sales_corr = sales_correction_deltas()
-        outbound, sale_no_code = assemble_outbound(sales_corr=sales_corr)
+        outbound, sale_no_code = assemble_outbound(
+            sales_corr=sales_corr, orphan_corr=orphan_corr,
+        )
         draws = []
         sales = []  # uid -> OutboundRecord
         for i, r in enumerate(outbound):
@@ -115,6 +119,14 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"Корректировки реализации: учтено в {corr_sales} продажах "
                 f"(Δкол-во {corr_qty_total}, Δвыручка {corr_sum_total})."
+            )
+        if orphan_corr:
+            back = sum((-v[0] for v in orphan_corr.values() if v[0] < 0), Decimal("0"))
+            extra = sum((v[0] for v in orphan_corr.values() if v[0] > 0), Decimal("0"))
+            self.stdout.write(
+                f"Корректировки реализации без исходной продажи (не проведена): "
+                f"{len(orphan_corr)} документо-строк — возвращено на склад {back} ед., "
+                f"доп. продаж {extra} ед."
             )
         if orphan_freight:
             self.stdout.write(self.style.WARNING(

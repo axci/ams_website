@@ -22,6 +22,8 @@ from .cogs_assembly import (
     RECEIPT,
     RETURN_COMM,
     SALE,
+    SALE_CORR_EXTRA,
+    SALE_CORR_RETURN,
     STOCKIN,
     STOCKOUT,
     WRITEOFF,
@@ -30,6 +32,7 @@ from .cogs_assembly import (
     assemble_outbound,
     correction_deltas,
     kitting_for_code,
+    orphan_sales_corrections,
     sales_correction_deltas,
 )
 from .costing import Draw, Lot, run_fifo
@@ -42,6 +45,8 @@ DOC_LABELS = {
     STOCKIN: "Оприходование (излишки)",
     RETURN_COMM: "Возврат от комиссионера",
     SALE: "Продажа",
+    SALE_CORR_RETURN: "Корректировка реализации (возврат)",
+    SALE_CORR_EXTRA: "Корректировка реализации (продажа)",
     STOCKOUT: "Списание (склад)",
     WRITEOFF: "Списание на расходы",
     KITTING: "Комплектация",
@@ -55,6 +60,8 @@ def _inbound_ref(r):
         return f"Оприходование {r.number}"
     if r.source == RETURN_COMM:
         return f"Возврат от комиссионера {r.number}"
+    if r.source == SALE_CORR_RETURN:
+        return f"Корректировка реализации {r.number}"
     if r.source == KITTING:
         return f"{r.operation_type or 'Комплектация'} {r.number}".strip()
     return "Ввод начальных остатков"
@@ -63,6 +70,8 @@ def _inbound_ref(r):
 def _outbound_ref(r):
     if r.source == SALE:
         return f"Продажа {r.number}"
+    if r.source == SALE_CORR_EXTRA:
+        return f"Корректировка реализации {r.number}"
     if r.source == STOCKOUT:
         return f"Списание {r.number}"
     if r.source == KITTING:
@@ -136,9 +145,12 @@ def build_product_ledger(code):
     """
     freight, _orphan = addexpense_freight(code=code)
     corr = correction_deltas(code=code)
-    inbound = assemble_inbound(freight, corr, code=code)
+    orphan_corr = orphan_sales_corrections(code=code)
+    inbound = assemble_inbound(freight, corr, code=code, orphan_corr=orphan_corr)
     sales_corr = sales_correction_deltas(code=code)
-    outbound, _no_code = assemble_outbound(code=code, sales_corr=sales_corr)
+    outbound, _no_code = assemble_outbound(
+        code=code, sales_corr=sales_corr, orphan_corr=orphan_corr,
+    )
 
     # Kitting «Комплектация запасов»: produced lots (cost from the last compute_cogs
     # run) and the code's consumption by kitting. Merge + re-sort only when present,
@@ -210,6 +222,8 @@ def build_product_ledger(code):
     retcomm_val = sum((r.cost for r in inbound if r.source == RETURN_COMM), Decimal("0"))
     kitting_in_qty = sum((r.qty for r in inbound if r.source == KITTING), Decimal("0"))
     kitting_in_val = sum((r.cost for r in inbound if r.source == KITTING), Decimal("0"))
+    salecorr_in_qty = sum((r.qty for r in inbound if r.source == SALE_CORR_RETURN), Decimal("0"))
+    salecorr_in_val = sum((r.cost for r in inbound if r.source == SALE_CORR_RETURN), Decimal("0"))
     kitting_out_qty = sum((r.qty for r in outbound if r.source == KITTING), Decimal("0"))
     writeoff_qty = sum((r.qty for r in outbound if not r.is_sale), Decimal("0"))
     revenue = sum((r.revenue for r in sales.values()), Decimal("0"))
@@ -223,8 +237,11 @@ def build_product_ledger(code):
         "retcomm_qty": retcomm_qty, "retcomm_val": retcomm_val,
         "kitting_in_qty": kitting_in_qty, "kitting_in_val": kitting_in_val,
         "kitting_out_qty": kitting_out_qty,
-        "in_qty": opening_qty + purchase_qty + surplus_qty + retcomm_qty + kitting_in_qty,
-        "in_val": opening_val + purchase_val + surplus_val + retcomm_val + kitting_in_val,
+        "salecorr_in_qty": salecorr_in_qty, "salecorr_in_val": salecorr_in_val,
+        "in_qty": (opening_qty + purchase_qty + surplus_qty + retcomm_qty
+                   + kitting_in_qty + salecorr_in_qty),
+        "in_val": (opening_val + purchase_val + surplus_val + retcomm_val
+                   + kitting_in_val + salecorr_in_val),
         "sale_lines": stats.sale_lines, "sold_qty": sum((r.qty for r in sales.values()), Decimal("0")),
         "sales_corr_qty": sales_corr_qty, "sales_corr_sum": sales_corr_sum,
         "revenue": revenue, "cogs": stats.sale_cogs, "profit": revenue - stats.sale_cogs,
@@ -315,6 +332,8 @@ def build_product_ledger_xlsx(code):
         ("Оприходование (излишки)", s["surplus_qty"], s["surplus_val"]),
         *([("Возврат от комиссионера (по себест.)", s["retcomm_qty"], s["retcomm_val"])]
           if (s["retcomm_qty"] or s["retcomm_val"]) else []),
+        *([("Корректировка реализации без продажи (возврат)", s["salecorr_in_qty"], s["salecorr_in_val"])]
+          if (s["salecorr_in_qty"] or s["salecorr_in_val"]) else []),
         ("Итого приход", s["in_qty"], s["in_val"]),
         ("Продано", s["sold_qty"], s["revenue"]),
         *([("в т.ч. корректировки реализации", s["sales_corr_qty"], s["sales_corr_sum"])]
