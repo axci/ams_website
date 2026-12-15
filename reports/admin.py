@@ -28,6 +28,8 @@ from .models import (
     AddExpenseLine,
     CashflowArticleMapping,
     CashflowDocument,
+    CommissionReport,
+    CommissionReportLine,
     Kitting,
     KittingLine,
     OpeningBalance,
@@ -519,6 +521,54 @@ class SalesCorrectionAdmin(admin.ModelAdmin):
                        "organization", "warehouse", "corrected_doc", "corrected_type",
                        "corrected_number", "corrected_date", "amount", "amount_delta",
                        "synced_at")
+
+    def get_queryset(self, request):
+        # distinct=True: the lines__* search joins `lines`.
+        return super().get_queryset(request).annotate(_lines=Count("lines", distinct=True))
+
+    @admin.display(description="строк", ordering="_lines")
+    def lines_count(self, obj):
+        return obj._lines
+
+    @admin.display(description="комментарий")
+    def short_comment(self, obj):
+        c = obj.comment or ""
+        return (c[:60] + "…") if len(c) > 60 else c
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class CommissionReportLineInline(admin.TabularInline):
+    model = CommissionReportLine
+    extra = 0
+    can_delete = False
+    fields = ("code", "product", "quantity", "line_sum")
+    readonly_fields = fields
+    ordering = ("id",)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(CommissionReport)
+class CommissionReportAdmin(admin.ModelAdmin):
+    """«Отчёт комиссионера» synced from 1С — the agent's actual sales of consigned
+    goods, the revenue side of the profit report for commission. Read-only: the
+    `sync_commissionreport` command owns the rows."""
+
+    date_hierarchy = "date"
+    list_display = ("date", "number", "operation_type", "counterparty",
+                    "amount", "lines_count", "short_comment")
+    list_filter = ("operation_type", "organization", "date")
+    search_fields = ("number", "counterparty", "comment", "lines__code", "lines__product")
+    ordering = ("-date", "-number")
+    inlines = [CommissionReportLineInline]
+    readonly_fields = ("number", "date", "operation_type", "counterparty", "comment",
+                       "organization", "amount", "synced_at")
 
     def get_queryset(self, request):
         # distinct=True: the lines__* search joins `lines`.

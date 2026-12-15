@@ -214,6 +214,17 @@ KITTING_1C = {
     "TIMEOUT": int(os.environ.get("KITTING_1C_TIMEOUT", "180") or "180"),
 }
 
+# Commission-agent reports (sync_commissionreport): «Отчёт комиссионера» — what the
+# commission agent (OZON/WB) actually sold, at the real sale price. The revenue side
+# of consigned goods (a «Передача на комиссию» hand-off is only a stock move). Same
+# 1С / ERP creds.
+COMMISSIONREPORT_1C = {
+    "URL": os.environ.get("COMMISSIONREPORT_1C_URL", ""),
+    "USER": os.environ.get("COMMISSIONREPORT_1C_USER", "") or os.environ.get("ERP_USER", ""),
+    "PASSWORD": os.environ.get("COMMISSIONREPORT_1C_PASSWORD", "") or os.environ.get("ERP_PASSWORD", ""),
+    "TIMEOUT": int(os.environ.get("COMMISSIONREPORT_1C_TIMEOUT", "180") or "180"),
+}
+
 # Run the 1С syncs from outside the office LAN: when ONEC_HOST is set (e.g. the
 # public address ONEC_HOST=http://46.181.248.12:60497) it replaces the scheme/host/
 # port of every 1С feed URL above, keeping each feed's path. Unset ⇒ the office-LAN
@@ -225,7 +236,7 @@ from ams.onec import apply_host as _apply_onec_host  # noqa: E402
 for _onec_cfg in (
     CASHFLOW_1C, RECEIPTS_1C, ADDEXPENSES_1C, STOCKIN_1C, STOCKOUT_1C,
     TRANSFER_1C, RECEIPTCORR_1C, SALES_1C, SALESCORR_1C, OPENINGBALANCE_1C,
-    KITTING_1C,
+    KITTING_1C, COMMISSIONREPORT_1C,
 ):
     _onec_cfg["URL"] = _apply_onec_host(_onec_cfg["URL"])
 

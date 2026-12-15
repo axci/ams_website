@@ -27,6 +27,7 @@ from .costing import Transform, allocate
 from .models import (
     AddExpense,
     AddExpenseLine,
+    CommissionReportLine,
     Kitting,
     KittingLine,
     KittingLotCost,
@@ -46,21 +47,22 @@ from .models import (
 )
 
 # Receipt operation types whose goods we cost into FIFO stock at their landed value:
-# supplier purchases and customer returns. «Возврат от комиссионера» (goods back from
-# a commission agent) ALSO re-enters stock, but the feed values it at the marketplace
-# RETAIL price (~3× cost), so it is NOT listed here — assemble_inbound adds it
-# separately, re-valued at the product's average landed cost so a later resale is not
-# over-costed.
+# supplier purchases and customer returns. «Возврат от комиссионера» (goods back from a
+# commission agent) is NOT listed and NOT re-entered: a «Передача на комиссию» hand-off
+# keeps the goods in the FIFO pool (they are still ours — see REVENUE_SALE_TYPES below),
+# so a return from the agent is a stock-neutral move.
 PURCHASE = "Поступление от поставщика"
 RETURN_FROM_CUSTOMER = "Возврат от покупателя"
 RETURN_FROM_COMMISSION = "Возврат от комиссионера"
 INBOUND_RECEIPT_TYPES = (PURCHASE, RETURN_FROM_CUSTOMER)
 
 # Sale operation types counted as revenue — each costed → a profit row: direct sales
-# «Продажа покупателю» and consignment hand-offs to a commission agent (OZON/WB)
-# «Передача на комиссию» (booked at the transfer/retail sum). «Выкуп комиссионером»
-# stays excluded (it would double-count goods already handed over on consignment).
-REVENUE_SALE_TYPES = (Sale.SALE, Sale.COMMISSION)
+# «Продажа покупателю» and commission buyouts «Выкуп комиссионером» (the agent buys the
+# consigned goods itself). «Передача на комиссию» is NOT revenue — it is only a stock
+# hand-off, so it draws nothing here; the agent's actual sales of consigned goods come
+# from «Отчёт комиссионера» (assemble_commission_sales), and the goods stay in the FIFO
+# pool until the agent reports them sold. See [[profit-report]].
+REVENUE_SALE_TYPES = (Sale.SALE, Sale.BUYOUT)
 
 # Inbound / outbound source kinds (also drive the audit report's labels).
 OPENING = "opening"
@@ -68,6 +70,7 @@ RECEIPT = "receipt"
 RETURN_COMM = "return_comm"
 STOCKIN = "stockin"
 SALE = "sale"
+COMMISSION_SALE = "commission_sale"  # outbound: a sale reported by «Отчёт комиссионера».
 STOCKOUT = "stockout"
 WRITEOFF = "writeoff"
 KITTING = "kitting"
@@ -382,12 +385,11 @@ def assemble_inbound(freight, corr, code=None, orphan_corr=None):
                 source=STOCKIN, qty=qty, cost=_dec(row["line_sum"]), base=_dec(row["line_sum"]),
             ))
 
-    # Commission returns «Возврат от комиссионера» — goods back from the agent. The
-    # feed values them at the marketplace RETAIL price (~3× cost), which would inflate
-    # the COGS of any later resale, so re-enter them at the product's AVERAGE landed
-    # cost from the stock built above (opening + purchases + surplus) — keeping the
-    # quantity balanced and later COGS at true cost. Fallback to the feed value only
-    # when the code has no other inbound to derive a cost from.
+    # Average landed cost per code from the stock built above (opening + purchases +
+    # surplus), used to value goods that re-enter the pool without their own cost (the
+    # sale-correction return below). «Возврат от комиссионера» is no longer added here:
+    # a «Передача на комиссию» hand-off keeps the goods in the pool (see REVENUE_SALE_TYPES
+    # and assemble_commission_sales), so a return from the agent is stock-neutral.
     avg = {}  # code -> [qty, cost]
     for r in records:
         a = avg.get(r.code)
@@ -397,41 +399,9 @@ def assemble_inbound(freight, corr, code=None, orphan_corr=None):
             a[0] += r.qty
             a[1] += r.cost
 
-    rcom = Receipt.objects.filter(operation_type=RETURN_FROM_COMMISSION)
-    if code:
-        rcom = rcom.filter(lines__code=code).distinct()
-    rcom_ids = list(rcom.values_list("id", flat=True))
-    rcom_meta = {
-        r["id"]: r for r in Receipt.objects.filter(id__in=rcom_ids).values(
-            "id", "number", "date", "counterparty", "operation_type",
-        )
-    }
-    rcom_agg = defaultdict(lambda: [Decimal("0"), Decimal("0")])  # (rid, code) -> [qty, feed_sum]
-    for row in ReceiptLine.objects.filter(
-        receipt_id__in=rcom_ids, is_expense=False,
-    ).values("receipt_id", "code", "quantity", "line_sum").iterator(chunk_size=CHUNK):
-        if code and row["code"] != code:
-            continue
-        acc = rcom_agg[(row["receipt_id"], row["code"])]
-        acc[0] += _dec(row["quantity"])
-        acc[1] += _dec(row["line_sum"])
-    for (rid, c), (qty, feed_sum) in rcom_agg.items():
-        if qty <= 0:
-            continue
-        m = rcom_meta.get(rid)
-        if not m:
-            continue
-        a = avg.get(c)
-        cost = (a[1] / a[0] * qty) if (a and a[0] > 0) else feed_sum
-        records.append(InboundRecord(
-            sortkey=(m["date"], 0, m["number"], c), code=c, date=m["date"],
-            number=m["number"], source=RETURN_COMM, qty=qty, cost=cost, base=cost,
-            counterparty=m["counterparty"], operation_type=m["operation_type"],
-        ))
-
     # «Корректировка реализации» of an absent sale, quantity cut (delta < 0): the goods
-    # return to stock. Value them at the product's average landed cost — the same basis
-    # as a commission return — so a later resale is costed, not flagged as shortfall.
+    # return to stock. Value them at the product's average landed cost so a later resale
+    # is costed, not flagged as shortfall.
     if orphan_corr:
         for (num, d, c), (qd, _sd) in orphan_corr.items():
             if (code and c != code) or qd >= 0:
@@ -456,13 +426,17 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None):
     into FIFO order (consumers assign the ``rank``), plus a count of sale lines with
     no product code. ``code`` restricts to one product.
 
-    Revenue sales (``REVENUE_SALE_TYPES`` — direct «Продажа покупателю» and consignment
-    «Передача на комиссию») are aggregated per (number, date, code) — a sale never
+    Revenue sales (``REVENUE_SALE_TYPES`` — direct «Продажа покупателю» and commission
+    buyouts «Выкуп комиссионером») are aggregated per (number, date, code) — a sale never
     splits one code across warehouses, so this preserves every report dimension — and
     ``sales_corr`` (from :func:`sales_correction_deltas`) is folded into the matching
     sale retroactively: its quantity delta flows through FIFO (so COGS and the remaining
     stock follow) and its sum delta adjusts revenue, at the sale's own date. This is the
     revenue/COGS mirror of how a receipt correction folds into its lot.
+
+    «Отчёт комиссионера» rows (:class:`~reports.models.CommissionReportLine`) are added
+    as commission sales — the actual sales of consigned goods, which «Передача на комиссию»
+    no longer provides — aggregated the same way, with folded returns netted per key.
 
     ``orphan_corr`` (from :func:`orphan_sales_corrections`) carries the corrections whose
     sale is absent from our books; its positive-delta entries become standalone extra
@@ -525,6 +499,47 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None):
                 source=SALE_CORR_EXTRA, qty=qd, is_sale=True,
                 revenue=sd, corr_qty=qd, corr_sum=sd,
             ))
+
+    # «Отчёт комиссионера» — the commission agent's actual sales of consigned goods.
+    # Each nets its folded returns per (number, date, code), then draws FIFO (COGS) and
+    # books its sum as revenue, like a direct sale. This is the revenue that «Передача на
+    # комиссию» no longer provides. A net-zero/negative report line (returns ≥ sales for
+    # that code) draws nothing — the goods simply stay in the pool. (A return exceeding
+    # the whole report is a rare edge handled when a real `returns` sample is available.)
+    comm_agg = {}
+    comm_qs = CommissionReportLine.objects.all()
+    if code:
+        comm_qs = comm_qs.filter(code=code)
+    for row in comm_qs.values(
+        "document__number", "document__date", "document__organization",
+        "document__counterparty", "code", "product", "quantity", "line_sum",
+    ).iterator(chunk_size=CHUNK):
+        if not row["code"]:
+            sale_no_code += 1
+        key = (row["document__number"], row["document__date"], row["code"])
+        agg = comm_agg.get(key)
+        if agg is None:
+            agg = comm_agg[key] = {
+                "number": row["document__number"], "date": row["document__date"],
+                "code": row["code"], "product": row["product"],
+                "counterparty": row["document__counterparty"],
+                "organization": row["document__organization"],
+                "qty": Decimal("0"), "revenue": Decimal("0"),
+            }
+        agg["qty"] += _dec(row["quantity"])
+        agg["revenue"] += _dec(row["line_sum"])
+        if not agg["product"] and row["product"]:
+            agg["product"] = row["product"]
+    for key, agg in comm_agg.items():
+        if agg["qty"] <= 0:
+            continue
+        records.append(OutboundRecord(
+            sortkey=(agg["date"], 0, agg["number"], agg["code"]),
+            code=agg["code"], date=agg["date"], number=agg["number"],
+            source=COMMISSION_SALE, qty=agg["qty"], is_sale=True, product=agg["product"],
+            counterparty=agg["counterparty"], organization=agg["organization"],
+            revenue=agg["revenue"],
+        ))
 
     # Write-offs: stock «Списание» ...
     so_qs = StockAdjustmentLine.objects.filter(document__direction=StockAdjustment.OUTFLOW)

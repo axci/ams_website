@@ -17,6 +17,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from .cogs_assembly import (
+    COMMISSION_SALE,
     KITTING,
     OPENING,
     RECEIPT,
@@ -45,6 +46,7 @@ DOC_LABELS = {
     STOCKIN: "Оприходование (излишки)",
     RETURN_COMM: "Возврат от комиссионера",
     SALE: "Продажа",
+    COMMISSION_SALE: "Продажа (отчёт комиссионера)",
     SALE_CORR_RETURN: "Корректировка реализации (возврат)",
     SALE_CORR_EXTRA: "Корректировка реализации (продажа)",
     STOCKOUT: "Списание (склад)",
@@ -70,6 +72,8 @@ def _inbound_ref(r):
 def _outbound_ref(r):
     if r.source == SALE:
         return f"Продажа {r.number}"
+    if r.source == COMMISSION_SALE:
+        return f"Отчёт комиссионера {r.number}"
     if r.source == SALE_CORR_EXTRA:
         return f"Корректировка реализации {r.number}"
     if r.source == STOCKOUT:

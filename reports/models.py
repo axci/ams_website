@@ -699,6 +699,73 @@ class SalesCorrectionLine(models.Model):
         return f"{self.product}: {self.quantity_before} → {self.quantity}"
 
 
+class CommissionReport(models.Model):
+    """«Отчёт комиссионера» from 1С (loaded by ``sync_commissionreport``) — the
+    commission agent's (OZON/WB) report of what it actually sold to end customers,
+    at the real sale price. This is the revenue event for consigned goods: a
+    «Передача на комиссию» hand-off is only a stock move (goods stay economically
+    ours), so the profit report recognizes the sale here, not at the hand-off.
+    ``items`` are the sold lines; a report may also carry ``returns`` (customer
+    returns, folded in as negative quantity by ``sync_commissionreport``). Like
+    [[Sale]], ``(number, date)`` is unique but ``number`` alone is not → full
+    refresh, no unique constraint. See [[profit-report]]."""
+
+    SALE_RETURN = "Продажа и возврат"
+
+    number = models.CharField("номер", max_length=32, db_index=True)
+    date = models.DateField("дата", db_index=True)
+    operation_type = models.CharField(
+        "вид операции", max_length=32, blank=True, default="", db_index=True,
+        help_text="Напр. «Продажа и возврат».",
+    )
+    counterparty = models.CharField("контрагент (комиссионер)", max_length=255, blank=True, default="")
+    comment = models.TextField("комментарий", blank=True, default="")
+    organization = models.CharField("организация", max_length=128, blank=True, default="")
+    amount = models.DecimalField(
+        "сумма", max_digits=15, decimal_places=2, default=0,
+        help_text="Сумма строк документа (выручка нетто после возвратов).",
+    )
+    synced_at = models.DateTimeField("обновлено синхронизацией", auto_now=True)
+
+    class Meta:
+        verbose_name = "отчёт комиссионера"
+        verbose_name_plural = "Отчёты комиссионера (выручка)"
+        ordering = ["-date", "-number"]
+        indexes = [
+            models.Index(fields=["operation_type", "date"]),
+        ]
+
+    def __str__(self):
+        return f"{self.number} от {self.date}: {self.amount}"
+
+
+class CommissionReportLine(models.Model):
+    """One goods line of a :class:`CommissionReport`: code/product/quantity/sum
+    (revenue) as sold by the agent. A customer return folded in from the report's
+    ``returns`` carries a negative ``quantity``/``line_sum``. ``code`` ties the item
+    to the cost side so the profit report matches the agent's revenue to FIFO COGS."""
+
+    document = models.ForeignKey(
+        CommissionReport, on_delete=models.CASCADE, related_name="lines",
+        verbose_name="отчёт комиссионера",
+    )
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С — ключ сопоставления товара с себестоимостью.",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    line_sum = models.DecimalField("сумма", max_digits=15, decimal_places=2, default=0)
+
+    class Meta:
+        verbose_name = "строка отчёта комиссионера"
+        verbose_name_plural = "строки отчёта комиссионера"
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.product}: {self.quantity} = {self.line_sum}"
+
+
 class OpeningBalance(models.Model):
     """«Ввод начальных остатков» from 1С (loaded by ``sync_openingbalance``) — the
     initial product stock at the data start. Dated 2024-10-31 (the day before the

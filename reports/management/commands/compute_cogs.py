@@ -21,11 +21,12 @@ lives in :mod:`reports.costing` (no DB). In outline:
    inventory-count surplus («Оприходование»), plus commission returns «Возврат от
    комиссионера» re-entered at the product's average landed cost (the feed values them
    at retail).
-4. **Outbound draws** — revenue sales (direct «Продажа покупателю» AND consignment
-   «Передача на комиссию» to a commission agent) costed → a profit row; plus write-offs
-   (stock «Списание» and «Списание на расходы») that consume lots but produce no row.
-   «Перемещение» is skipped (company-wide FIFO is location-free); «Выкуп комиссионером»
-   is excluded (would double-count consigned goods).
+4. **Outbound draws** — revenue sales (direct «Продажа покупателю» AND commission buyouts
+   «Выкуп комиссионером») and «Отчёт комиссионера» rows (the agent's actual sales of
+   consigned goods) costed → a profit row; plus write-offs (stock «Списание» and
+   «Списание на расходы») that consume lots but produce no row. «Передача на комиссию» is
+   only a stock hand-off — the goods stay in the pool until the agent reports them sold —
+   and «Перемещение» / «Возврат от комиссионера» are stock-neutral, so none of these draw.
 5. **Replay** per product ``code`` in date order → a FIFO COGS per sale line.
 
 See [[profit-report]] for the costing decisions and their caveats (notably the
@@ -38,6 +39,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from reports.cogs_assembly import (
+    COMMISSION_SALE,
     addexpense_freight,
     assemble_inbound,
     assemble_outbound,
@@ -96,6 +98,8 @@ class Command(BaseCommand):
         results, stats = run_fifo(lots, draws, transforms=transforms, produced_out=produced)
 
         revenue_total = sum((r.revenue for r in sales), Decimal("0"))
+        comm_sales = [r for r in sales if r.source == COMMISSION_SALE]
+        comm_revenue = sum((r.revenue for r in comm_sales), Decimal("0"))
         corr_sales = sum(1 for r in sales if r.corr_qty or r.corr_sum)
         corr_qty_total = sum((r.corr_qty for r in sales), Decimal("0"))
         corr_sum_total = sum((r.corr_sum for r in sales), Decimal("0"))
@@ -114,6 +118,11 @@ class Command(BaseCommand):
                 f"Комплектация запасов: {stats.transforms} документов, "
                 f"собрано/разобрано {stats.assembled_lots} партий на {stats.assembled_cost} "
                 f"(компонентов не хватило на {stats.transform_shortfall_qty} ед.)."
+            )
+        if comm_sales:
+            self.stdout.write(
+                f"Отчёты комиссионера: {len(comm_sales)} строк продаж, "
+                f"выручка {comm_revenue} (себестоимость в общем итоге выше)."
             )
         if corr_sales:
             self.stdout.write(

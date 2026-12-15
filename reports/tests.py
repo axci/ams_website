@@ -1,21 +1,30 @@
-"""Tests for the FIFO profit/stock assembly — focused on «Корректировка реализации»
-of a sale that is absent from our mirror (an un-posted «не проведён» «Расходная
-накладная» the sales feed never served).
+"""Tests for the FIFO profit/stock assembly.
 
-1С posts such a correction as a real stock movement; our fold could only apply a
-correction that landed on a matched sale draw, so these were silently dropped —
-leaving the on-hand short (the УТ000014998 / «Корректировка 24» case: 10 шт missing).
-:func:`reports.cogs_assembly.orphan_sales_corrections` now applies them standalone.
+Two areas:
+
+* **Orphaned sales corrections** — a «Корректировка реализации» of a sale absent from
+  our mirror (an un-posted «не проведён» «Расходная накладная») was silently dropped,
+  leaving on-hand short (the УТ000014998 / «Корректировка 24» case: 10 шт missing).
+  :func:`reports.cogs_assembly.orphan_sales_corrections` now applies them standalone.
+
+* **Commission revenue from «Отчёт комиссионера»** — consigned goods are recognized as
+  sold when the agent reports them (Option A): «Передача на комиссию» and «Возврат от
+  комиссионера» are stock-neutral (goods stay in the FIFO pool), «Выкуп комиссионером»
+  is revenue, and «Отчёт комиссионера» `items` are the actual sales drawing FIFO.
 """
 from datetime import date
 from decimal import Decimal
 
 from django.test import TestCase
 
-from reports.cogs_assembly import orphan_sales_corrections
+from reports.cogs_assembly import RETURN_FROM_COMMISSION, orphan_sales_corrections
 from reports.models import (
+    CommissionReport,
+    CommissionReportLine,
     OpeningBalance,
     OpeningBalanceLine,
+    Receipt,
+    ReceiptLine,
     Sale,
     SaleLine,
     SalesCorrection,
@@ -56,6 +65,31 @@ def _correction(number, d, corrected_number, corrected_date, qty, qty_before,
         line_sum=Decimal(line_sum), sum_before=Decimal(sum_before),
     )
     return doc
+
+
+def _commission_report(number, d, items, operation_type=CommissionReport.SALE_RETURN):
+    """`items` is a list of (code, quantity, line_sum) — signs as stored (a folded
+    return is already negative)."""
+    doc = CommissionReport.objects.create(
+        number=number, date=d, operation_type=operation_type,
+        amount=sum((Decimal(s) for _c, _q, s in items), Decimal("0")),
+    )
+    for c, q, s in items:
+        CommissionReportLine.objects.create(
+            document=doc, code=c, quantity=Decimal(q), line_sum=Decimal(s),
+        )
+    return doc
+
+
+def _return_from_commission(number, d, qty, line_sum, code=CODE):
+    rc = Receipt.objects.create(
+        number=number, date=d, operation_type=RETURN_FROM_COMMISSION, amount=Decimal(line_sum),
+    )
+    ReceiptLine.objects.create(
+        receipt=rc, is_expense=False, code=code, quantity=Decimal(qty),
+        line_sum=Decimal(line_sum), price=Decimal("0"),
+    )
+    return rc
 
 
 class OrphanSalesCorrectionTests(TestCase):
@@ -115,21 +149,83 @@ class OrphanSalesCorrectionTests(TestCase):
         self.assertEqual(s["revenue"], Decimal("250"))
         self.assertEqual(s["leftover_qty"], Decimal("95"))        # 100 − 5, not 100−5+5
 
-    def test_correction_of_excluded_buyout_is_ignored(self):
-        """A correction of a «Выкуп комиссионером» sale (excluded from revenue to avoid
-        double-counting consigned goods) is neither folded nor applied standalone."""
-        _opening(qty="100", value="1000")
-        _sale("00НФ-000200", date(2024, 11, 8), qty="7", line_sum="350",
-              operation_type=Sale.BUYOUT)
-        _correction(
-            number="00НФ-000201", d=date(2024, 11, 12),
-            corrected_number="00НФ-000200", corrected_date=date(2024, 11, 8),
-            qty="0", qty_before="7",
+
+class CommissionReportCostingTests(TestCase):
+    def test_commission_item_is_revenue_sale_drawing_fifo(self):
+        """«Отчёт комиссионера» item → a revenue sale that draws FIFO for its quantity."""
+        _opening(qty="100", value="1000")  # avg unit cost = 10
+        _commission_report("00НФ-000089", date(2026, 10, 31), [(CODE, "4", "2000")])
+
+        data = build_product_ledger(CODE)
+        s = data["summary"]
+        self.assertEqual(s["sold_qty"], Decimal("4"))
+        self.assertEqual(s["revenue"], Decimal("2000"))
+        self.assertEqual(s["cogs"], Decimal("40"))               # 4 × avg 10
+        self.assertEqual(s["leftover_qty"], Decimal("96"))       # 100 − 4
+        self.assertIn(
+            "Продажа (отчёт комиссионера)",
+            [ev["doc_type"] for ev in data["events"] if ev["kind"] == "out"],
         )
 
-        self.assertEqual(orphan_sales_corrections(code=CODE), {})  # sale exists → not orphan
+    def test_peredacha_na_komissiyu_is_stock_neutral(self):
+        """«Передача на комиссию» is no longer a revenue sale — it draws nothing, so the
+        consigned goods stay in the pool until the agent reports them sold."""
+        _opening(qty="100", value="1000")
+        _sale("00НФ-000300", date(2026, 10, 15), qty="30", line_sum="9000",
+              operation_type=Sale.COMMISSION)
 
         s = build_product_ledger(CODE)["summary"]
-        self.assertEqual(s["salecorr_in_qty"], Decimal("0"))
-        self.assertEqual(s["sold_qty"], Decimal("0"))             # buyout not counted as revenue
-        self.assertEqual(s["leftover_qty"], Decimal("100"))       # stock untouched
+        self.assertEqual(s["sold_qty"], Decimal("0"))
+        self.assertEqual(s["revenue"], Decimal("0"))
+        self.assertEqual(s["leftover_qty"], Decimal("100"))
+
+    def test_vozvrat_ot_komissionera_is_stock_neutral(self):
+        """«Возврат от комиссионера» no longer re-enters stock (the goods never left the
+        pool), so on-hand is unchanged by it."""
+        _opening(qty="100", value="1000")
+        _return_from_commission("ПР-000001", date(2026, 10, 20), qty="5", line_sum="1500")
+
+        s = build_product_ledger(CODE)["summary"]
+        self.assertEqual(s["retcomm_qty"], Decimal("0"))
+        self.assertEqual(s["leftover_qty"], Decimal("100"))
+
+    def test_buyout_is_revenue_sale(self):
+        """«Выкуп комиссионером» now counts as a revenue sale (it was excluded before)."""
+        _opening(qty="100", value="1000")  # avg unit cost = 10
+        _sale("00НФ-000200", date(2026, 10, 8), qty="7", line_sum="3500",
+              operation_type=Sale.BUYOUT)
+
+        s = build_product_ledger(CODE)["summary"]
+        self.assertEqual(s["sold_qty"], Decimal("7"))
+        self.assertEqual(s["revenue"], Decimal("3500"))
+        self.assertEqual(s["cogs"], Decimal("70"))               # 7 × avg 10
+        self.assertEqual(s["leftover_qty"], Decimal("93"))       # 100 − 7
+
+    def test_report_returns_net_against_items(self):
+        """A report's `returns` fold in as negative lines; `services` (fee) is ignored."""
+        from reports.management.commands.sync_commissionreport import build_objects
+
+        rows = [{
+            "number": "00НФ-000090", "date": "2026-11-30", "operationType": "Продажа и возврат",
+            "items": [{"code": CODE, "quantity": 5, "sum": 2500}],
+            "returns": [{"code": CODE, "quantity": 2, "sum": 1000}],
+            "services": [{"sum": 300}],
+        }]
+        pairs, skipped = build_objects(rows)
+        self.assertEqual(skipped, 0)
+        doc, lines = pairs[0]
+        self.assertEqual(sum(l["quantity"] for l in lines), Decimal("3"))   # 5 − 2
+        self.assertEqual(sum(l["line_sum"] for l in lines), Decimal("1500"))  # 2500 − 1000
+        self.assertEqual(doc.amount, Decimal("1500"))                        # services ignored
+
+    def test_report_item_strips_code_whitespace(self):
+        """1С pads codes with spaces (e.g. '012289     ') — they must be stripped so the
+        line matches the cost side."""
+        from reports.management.commands.sync_commissionreport import build_objects
+
+        rows = [{
+            "number": "00НФ-000091", "date": "2026-11-30",
+            "items": [{"code": "012289     ", "quantity": 1, "sum": 972}],
+        }]
+        pairs, _skipped = build_objects(rows)
+        self.assertEqual(pairs[0][1][0]["code"], "012289")
