@@ -1,11 +1,17 @@
 """Tests for the FIFO profit/stock assembly.
 
-Two areas:
+Three areas:
 
 * **Orphaned sales corrections** — a «Корректировка реализации» of a sale absent from
   our mirror (an un-posted «не проведён» «Расходная накладная») was silently dropped,
   leaving on-hand short (the УТ000014998 / «Корректировка 24» case: 10 шт missing).
   :func:`reports.cogs_assembly.orphan_sales_corrections` now applies them standalone.
+
+* **Orphaned receipt corrections** — the inbound mirror: a «Корректировка поступления» of
+  an absent («не проведён») «Приходная накладная» was likewise dropped (the УТ000003091
+  case: «Корректировка 43 (вх. УТ000001426)» removes 69 шт).
+  :func:`reports.cogs_assembly.orphan_receipt_corrections` now applies them standalone —
+  a quantity cut is a write-off, a quantity raise is a stock-in.
 
 * **Commission revenue from «Отчёт комиссионера»** — consigned goods are recognized as
   sold when the agent reports them (Option A): «Передача на комиссию» and «Возврат от
@@ -17,13 +23,20 @@ from decimal import Decimal
 
 from django.test import TestCase
 
-from reports.cogs_assembly import RETURN_FROM_COMMISSION, orphan_sales_corrections
+from reports.cogs_assembly import (
+    PURCHASE,
+    RETURN_FROM_COMMISSION,
+    orphan_receipt_corrections,
+    orphan_sales_corrections,
+)
 from reports.models import (
     CommissionReport,
     CommissionReportLine,
     OpeningBalance,
     OpeningBalanceLine,
     Receipt,
+    ReceiptCorrection,
+    ReceiptCorrectionLine,
     ReceiptLine,
     Sale,
     SaleLine,
@@ -92,6 +105,32 @@ def _return_from_commission(number, d, qty, line_sum, code=CODE):
     return rc
 
 
+def _receipt(number, d, qty, line_sum, operation_type=PURCHASE, code=CODE):
+    rc = Receipt.objects.create(
+        number=number, date=d, operation_type=operation_type, amount=Decimal(line_sum),
+    )
+    ReceiptLine.objects.create(
+        receipt=rc, is_expense=False, code=code, quantity=Decimal(qty),
+        line_sum=Decimal(line_sum), price=Decimal("0"),
+    )
+    return rc
+
+
+def _receipt_correction(number, d, corrected_number, corrected_date, qty, qty_before,
+                        line_sum="0", sum_before="0", code=CODE):
+    doc = ReceiptCorrection.objects.create(
+        number=number, date=d, corrected_type=ReceiptCorrection.CORRECTED_RECEIPT,
+        corrected_number=corrected_number, corrected_date=corrected_date,
+        operation_type="Корректировка по согласованию сторон",
+    )
+    ReceiptCorrectionLine.objects.create(
+        document=doc, is_expense=False, code=code,
+        quantity=Decimal(qty), quantity_before=Decimal(qty_before),
+        line_sum=Decimal(line_sum), sum_before=Decimal(sum_before),
+    )
+    return doc
+
+
 class OrphanSalesCorrectionTests(TestCase):
     def test_reversal_of_absent_sale_returns_to_stock_at_avg_cost(self):
         """«Корректировка 24»-style case: the corrected «Расходная накладная» is absent,
@@ -148,6 +187,70 @@ class OrphanSalesCorrectionTests(TestCase):
         self.assertEqual(s["sold_qty"], Decimal("5"))             # 10 folded down to 5
         self.assertEqual(s["revenue"], Decimal("250"))
         self.assertEqual(s["leftover_qty"], Decimal("95"))        # 100 − 5, not 100−5+5
+
+
+class OrphanReceiptCorrectionTests(TestCase):
+    def test_reduction_on_absent_receipt_removes_from_stock(self):
+        """УТ000003091 / «Корректировка 43 (вх. УТ000001426)» case: the corrected «Приходная
+        накладная (не проведён)» is absent, quantity cut 200→131 → 69 units leave the pool
+        as a write-off (no revenue), at the correction's own date."""
+        _opening(qty="200", value="2000")  # avg unit cost = 10
+        _receipt_correction(
+            number="00НФ-000043", d=date(2024, 12, 10),
+            corrected_number="00НФ-000491", corrected_date=date(2024, 8, 7),
+            qty="131", qty_before="200",
+        )
+
+        orphan = orphan_receipt_corrections(code=CODE)
+        self.assertEqual(
+            orphan, {("00НФ-000043", date(2024, 12, 10), CODE): [Decimal("-69"), Decimal("0")]},
+        )
+
+        data = build_product_ledger(CODE)
+        s = data["summary"]
+        self.assertEqual(s["rcorr_out_qty"], Decimal("69"))
+        self.assertEqual(s["writeoff_qty"], Decimal("69"))        # counted among write-offs
+        self.assertEqual(s["revenue"], Decimal("0"))              # a write-off, not a sale
+        self.assertEqual(s["leftover_qty"], Decimal("131"))       # 200 − 69
+        self.assertIn(
+            "Корректировка поступления (списание)",
+            [ev["doc_type"] for ev in data["events"] if ev["kind"] == "out"],
+        )
+
+    def test_increase_on_absent_receipt_adds_to_stock(self):
+        """A positive delta on an absent receipt → extra goods enter the pool, valued at
+        the correction's own sum delta."""
+        _opening(qty="100", value="1000")
+        _receipt_correction(
+            number="00НФ-000055", d=date(2024, 12, 12),
+            corrected_number="00НФ-000492", corrected_date=date(2024, 8, 8),
+            qty="15", qty_before="10", line_sum="300", sum_before="200",  # +5 units, +100 value
+        )
+
+        s = build_product_ledger(CODE)["summary"]
+        self.assertEqual(s["rcorr_in_qty"], Decimal("5"))
+        self.assertEqual(s["rcorr_in_val"], Decimal("100"))       # sum delta 300 − 200
+        self.assertEqual(s["in_qty"], Decimal("105"))             # counted in «Итого приход»
+        self.assertEqual(s["leftover_qty"], Decimal("105"))       # 100 + 5
+
+    def test_correction_of_existing_receipt_folds_not_doubled(self):
+        """When the corrected receipt IS in our books the correction folds into that lot
+        (correction_deltas) — it must NOT also be applied standalone."""
+        _opening(qty="50", value="500")
+        _receipt("00НФ-000600", date(2024, 11, 5), qty="20", line_sum="200")
+        _receipt_correction(
+            number="00НФ-000601", d=date(2024, 11, 10),
+            corrected_number="00НФ-000600", corrected_date=date(2024, 11, 5),
+            qty="12", qty_before="20", line_sum="120", sum_before="200",  # receipt 20 → 12
+        )
+
+        self.assertEqual(orphan_receipt_corrections(code=CODE), {})  # not an orphan
+
+        s = build_product_ledger(CODE)["summary"]
+        self.assertEqual(s["rcorr_in_qty"], Decimal("0"))
+        self.assertEqual(s["rcorr_out_qty"], Decimal("0"))
+        self.assertEqual(s["purchase_qty"], Decimal("12"))        # 20 folded down to 12
+        self.assertEqual(s["leftover_qty"], Decimal("62"))        # 50 + 12, not 50+12−8
 
 
 class CommissionReportCostingTests(TestCase):

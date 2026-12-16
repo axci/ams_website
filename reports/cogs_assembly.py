@@ -78,6 +78,10 @@ SALE_CORR_RETURN = "sale_corr_return"  # inbound: «Корректировка �
 #                                        sale cut its quantity → goods back to stock.
 SALE_CORR_EXTRA = "sale_corr_extra"    # outbound: such a correction raised the quantity →
 #                                        extra units sold.
+RECEIPT_CORR_IN = "receipt_corr_in"    # inbound: «Корректировка поступления» of an absent
+#                                        receipt raised its quantity → extra goods in.
+RECEIPT_CORR_OUT = "receipt_corr_out"  # outbound: such a correction cut the quantity →
+#                                        goods leave the pool (write-off, no revenue).
 
 CHUNK = 5000
 
@@ -284,15 +288,81 @@ def orphan_sales_corrections(code=None):
     return orphan
 
 
+def orphan_receipt_corrections(code=None):
+    """«Корректировка поступления» whose corrected «Приходная накладная» is ABSENT from
+    our receipts mirror under ANY operation type — typically a correction of an un-posted
+    («не проведён») receipt that the receipts feed never served. 1С posts these as real
+    stock movements (confirmed against the 1С stock card — e.g. «Корректировка поступления
+    43 (вх. УТ000001426)» removes 69 шт of УТ000003091 on 2024-12-10, its «Приходная
+    накладная 491 … (не проведён)» never appearing), so — unlike a correction that folds
+    into a matched receipt lot (:func:`correction_deltas` / :func:`assemble_inbound`) —
+    these are applied standalone, at the CORRECTION document's own date.
+
+    Returns ``{(corr_number, corr_date, code): [qty_delta, sum_delta]}`` keyed by the
+    correction itself. Receipts are inbound, so the sign is the MIRROR of
+    :func:`orphan_sales_corrections`:
+
+      * ``qty_delta < 0`` — the receipt quantity was cut, so the goods leave the pool →
+        an outbound write-off draw (:func:`assemble_outbound`, no revenue),
+      * ``qty_delta > 0`` — extra goods entered → an inbound lot (:func:`assemble_inbound`,
+        valued at the correction's own sum delta).
+
+    A correction whose corrected receipt IS in our books (matched and folded by
+    :func:`correction_deltas`) is omitted, tested with the same (number, date, code) grain
+    the fold uses, so a correction never both folds and applies standalone. Only goods
+    lines (``is_expense=False``) move stock. ``code`` restricts to one product."""
+    line_qs = ReceiptCorrectionLine.objects.filter(
+        is_expense=False,
+        document__corrected_type=ReceiptCorrection.CORRECTED_RECEIPT,
+    )
+    if code:
+        line_qs = line_qs.filter(code=code)
+    rows = list(line_qs.values(
+        "document__number", "document__date",
+        "document__corrected_number", "document__corrected_date",
+        "code", "quantity", "quantity_before", "line_sum", "sum_before",
+    ))
+    if not rows:
+        return {}
+
+    # Which corrected receipts exist in our mirror (ANY operation type)? Scope the scan to
+    # the referenced document numbers so this stays cheap on the full run.
+    corrected_numbers = {r["document__corrected_number"] for r in rows if r["document__corrected_number"]}
+    existing = set()
+    if corrected_numbers:
+        rc_qs = ReceiptLine.objects.filter(is_expense=False, receipt__number__in=corrected_numbers)
+        if code:
+            rc_qs = rc_qs.filter(code=code)
+        for s in rc_qs.values(
+            "receipt__number", "receipt__date", "code",
+        ).iterator(chunk_size=CHUNK):
+            existing.add((s["receipt__number"], s["receipt__date"], s["code"]))
+
+    orphan = defaultdict(lambda: [Decimal("0"), Decimal("0")])
+    for r in rows:
+        corrected_key = (
+            r["document__corrected_number"], r["document__corrected_date"], r["code"],
+        )
+        if corrected_key in existing:
+            continue  # the corrected receipt is in our books — folded in assemble_inbound
+        okey = (r["document__number"], r["document__date"], r["code"])
+        orphan[okey][0] += _dec(r["quantity"]) - _dec(r["quantity_before"])
+        orphan[okey][1] += _dec(r["line_sum"]) - _dec(r["sum_before"])
+    return orphan
+
+
 # ---- inbound lots ----------------------------------------------------------
 
-def assemble_inbound(freight, corr, code=None, orphan_corr=None):
+def assemble_inbound(freight, corr, code=None, orphan_corr=None, orphan_rcorr=None):
     """Return inbound :class:`InboundRecord`s sorted into FIFO order (consumers
     assign the ``rank`` as the index). ``code`` restricts to one product.
     ``orphan_corr`` (from :func:`orphan_sales_corrections`) re-enters the goods of a
     sales correction whose sale is absent from our books — its negative-delta entries
     become inbound lots here; the positive ones become extra sales in
-    :func:`assemble_outbound`."""
+    :func:`assemble_outbound`. ``orphan_rcorr`` (from
+    :func:`orphan_receipt_corrections`) is the receipt-side mirror — its positive-delta
+    entries (an absent receipt's quantity raised) become inbound lots here; the negative
+    ones become write-offs in :func:`assemble_outbound`."""
     records = []
 
     # Opening balances «Ввод начальных остатков» — the earliest lots (sort src -1 so
@@ -415,13 +485,28 @@ def assemble_inbound(freight, corr, code=None, orphan_corr=None):
                 operation_type="Корректировка реализации",
             ))
 
+    # «Корректировка поступления» of an absent receipt, quantity raised (delta > 0): the
+    # extra goods enter the pool, valued at the correction's own sum delta (fall back to
+    # the product's average landed cost if the correction carries no positive value).
+    if orphan_rcorr:
+        for (num, d, c), (qd, sd) in orphan_rcorr.items():
+            if (code and c != code) or qd <= 0:
+                continue
+            a = avg.get(c)
+            cost = sd if sd > 0 else ((a[1] / a[0] * qd) if (a and a[0] > 0) else Decimal("0"))
+            records.append(InboundRecord(
+                sortkey=(d, 0, num, c), code=c, date=d, number=num,
+                source=RECEIPT_CORR_IN, qty=qd, cost=cost, base=cost,
+                operation_type="Корректировка поступления",
+            ))
+
     records.sort(key=lambda r: r.sortkey)
     return records
 
 
 # ---- outbound draws --------------------------------------------------------
 
-def assemble_outbound(code=None, sales_corr=None, orphan_corr=None):
+def assemble_outbound(code=None, sales_corr=None, orphan_corr=None, orphan_rcorr=None):
     """Return ``(records, sale_no_code)`` — outbound :class:`OutboundRecord`s sorted
     into FIFO order (consumers assign the ``rank``), plus a count of sale lines with
     no product code. ``code`` restricts to one product.
@@ -440,7 +525,11 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None):
 
     ``orphan_corr`` (from :func:`orphan_sales_corrections`) carries the corrections whose
     sale is absent from our books; its positive-delta entries become standalone extra
-    sales here (the negative ones re-enter stock in :func:`assemble_inbound`)."""
+    sales here (the negative ones re-enter stock in :func:`assemble_inbound`).
+    ``orphan_rcorr`` (from :func:`orphan_receipt_corrections`) is the receipt-side mirror —
+    its negative-delta entries (an absent receipt's quantity cut) become standalone
+    write-offs here with no revenue (the positive ones add stock in
+    :func:`assemble_inbound`)."""
     records = []
     sale_no_code = 0
     sales_corr = sales_corr or {}
@@ -498,6 +587,19 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None):
                 sortkey=(d, 0, num, c), code=c, date=d, number=num,
                 source=SALE_CORR_EXTRA, qty=qd, is_sale=True,
                 revenue=sd, corr_qty=qd, corr_sum=sd,
+            ))
+
+    # «Корректировка поступления» of an absent receipt, quantity cut (delta < 0): the goods
+    # leave the pool as a write-off (no revenue), at the correction's own date — the
+    # inbound mirror (delta > 0) adds stock in assemble_inbound. Sorted in the stock-«Списание»
+    # tier (src 1) among same-day outbounds.
+    if orphan_rcorr:
+        for (num, d, c), (qd, _sd) in orphan_rcorr.items():
+            if (code and c != code) or qd >= 0:
+                continue
+            records.append(OutboundRecord(
+                sortkey=(d, 1, num, c), code=c, date=d, number=num,
+                source=RECEIPT_CORR_OUT, qty=-qd, is_sale=False,
             ))
 
     # «Отчёт комиссионера» — the commission agent's actual sales of consigned goods.
