@@ -33,10 +33,9 @@ from .cogs_assembly import (
     addexpense_freight,
     assemble_inbound,
     assemble_outbound,
-    correction_deltas,
     kitting_for_code,
-    orphan_receipt_corrections,
     orphan_sales_corrections,
+    receipt_corrections,
     sales_correction_deltas,
 )
 from .costing import Draw, Lot, run_fifo
@@ -157,15 +156,14 @@ def build_product_ledger(code):
     and leftover stock.
     """
     freight, _orphan = addexpense_freight(code=code)
-    corr = correction_deltas(code=code)
     orphan_corr = orphan_sales_corrections(code=code)
-    orphan_rcorr = orphan_receipt_corrections(code=code)
+    rcorr = receipt_corrections(code=code)
     inbound = assemble_inbound(
-        freight, corr, code=code, orphan_corr=orphan_corr, orphan_rcorr=orphan_rcorr,
+        freight, code=code, orphan_corr=orphan_corr, rcorr=rcorr,
     )
     sales_corr = sales_correction_deltas(code=code)
     outbound, _no_code = assemble_outbound(
-        code=code, sales_corr=sales_corr, orphan_corr=orphan_corr, orphan_rcorr=orphan_rcorr,
+        code=code, sales_corr=sales_corr, orphan_corr=orphan_corr, rcorr=rcorr,
     )
 
     # Kitting «Комплектация запасов»: produced lots (cost from the last compute_cogs
@@ -349,13 +347,13 @@ def build_product_ledger_xlsx(code):
     # Summary block.
     summary_lines = [
         ("Начальный остаток", s["opening_qty"], s["opening_val"]),
-        ("Поступления (с доставкой/корр.)", s["purchase_qty"], s["purchase_val"]),
+        ("Поступления (с доставкой)", s["purchase_qty"], s["purchase_val"]),
         ("Оприходование (излишки)", s["surplus_qty"], s["surplus_val"]),
         *([("Возврат от комиссионера (по себест.)", s["retcomm_qty"], s["retcomm_val"])]
           if (s["retcomm_qty"] or s["retcomm_val"]) else []),
         *([("Корректировка реализации без продажи (возврат)", s["salecorr_in_qty"], s["salecorr_in_val"])]
           if (s["salecorr_in_qty"] or s["salecorr_in_val"]) else []),
-        *([("Корректировка поступления без поступления (приход)", s["rcorr_in_qty"], s["rcorr_in_val"])]
+        *([("Корректировка поступления (приход)", s["rcorr_in_qty"], s["rcorr_in_val"])]
           if (s["rcorr_in_qty"] or s["rcorr_in_val"]) else []),
         ("Итого приход", s["in_qty"], s["in_val"]),
         ("Продано", s["sold_qty"], s["revenue"]),
@@ -365,7 +363,7 @@ def build_product_ledger_xlsx(code):
         ("Прибыль", None, s["profit"]),
         ("Продано без себестоимости (shortfall), ед.", s["shortfall_qty"], None),
         ("Списания (склад + на расходы)", s["writeoff_qty"], s["writeoff_cost"]),
-        *([("в т.ч. корректировки поступления без поступления", s["rcorr_out_qty"], None)]
+        *([("в т.ч. корректировки поступления (списание)", s["rcorr_out_qty"], None)]
           if s["rcorr_out_qty"] else []),
         ("Остаток на складе", s["leftover_qty"], s["leftover_val"]),
     ]

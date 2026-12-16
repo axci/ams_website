@@ -7,11 +7,14 @@ Three areas:
   leaving on-hand short (the УТ000014998 / «Корректировка 24» case: 10 шт missing).
   :func:`reports.cogs_assembly.orphan_sales_corrections` now applies them standalone.
 
-* **Orphaned receipt corrections** — the inbound mirror: a «Корректировка поступления» of
-  an absent («не проведён») «Приходная накладная» was likewise dropped (the УТ000003091
-  case: «Корректировка 43 (вх. УТ000001426)» removes 69 шт).
-  :func:`reports.cogs_assembly.orphan_receipt_corrections` now applies them standalone —
-  a quantity cut is a write-off, a quantity raise is a stock-in.
+* **Receipt corrections at their own date** — every «Корректировка поступления» posts a
+  stock move on the CORRECTION's own date (a quantity cut → write-off, a raise → stock-in)
+  instead of folding back into the corrected receipt's lot. Folding moved the delta
+  retroactively and reported the intervening sales with zero cost; dating it to the
+  correction (as 1С does — the УТ000003091 case: «Корректировка 43 (вх. УТ000001426)»
+  removes 69 шт on 2024-12-10) keeps those sales costed. This covers both a correction of
+  a posted receipt and one of an absent («не проведён») receipt the feed never served
+  (:func:`reports.cogs_assembly.receipt_corrections`).
 
 * **Commission revenue from «Отчёт комиссионера»** — consigned goods are recognized as
   sold when the agent reports them (Option A): «Передача на комиссию» and «Возврат от
@@ -26,8 +29,8 @@ from django.test import TestCase
 from reports.cogs_assembly import (
     PURCHASE,
     RETURN_FROM_COMMISSION,
-    orphan_receipt_corrections,
     orphan_sales_corrections,
+    receipt_corrections,
 )
 from reports.models import (
     CommissionReport,
@@ -189,7 +192,7 @@ class OrphanSalesCorrectionTests(TestCase):
         self.assertEqual(s["leftover_qty"], Decimal("95"))        # 100 − 5, not 100−5+5
 
 
-class OrphanReceiptCorrectionTests(TestCase):
+class ReceiptCorrectionTests(TestCase):
     def test_reduction_on_absent_receipt_removes_from_stock(self):
         """УТ000003091 / «Корректировка 43 (вх. УТ000001426)» case: the corrected «Приходная
         накладная (не проведён)» is absent, quantity cut 200→131 → 69 units leave the pool
@@ -201,9 +204,9 @@ class OrphanReceiptCorrectionTests(TestCase):
             qty="131", qty_before="200",
         )
 
-        orphan = orphan_receipt_corrections(code=CODE)
+        rcorr = receipt_corrections(code=CODE)
         self.assertEqual(
-            orphan, {("00НФ-000043", date(2024, 12, 10), CODE): [Decimal("-69"), Decimal("0")]},
+            rcorr, {("00НФ-000043", date(2024, 12, 10), CODE): [Decimal("-69"), Decimal("0")]},
         )
 
         data = build_product_ledger(CODE)
@@ -233,9 +236,12 @@ class OrphanReceiptCorrectionTests(TestCase):
         self.assertEqual(s["in_qty"], Decimal("105"))             # counted in «Итого приход»
         self.assertEqual(s["leftover_qty"], Decimal("105"))       # 100 + 5
 
-    def test_correction_of_existing_receipt_folds_not_doubled(self):
-        """When the corrected receipt IS in our books the correction folds into that lot
-        (correction_deltas) — it must NOT also be applied standalone."""
+    def test_correction_of_existing_receipt_applies_on_own_date(self):
+        """A correction of a receipt that IS in our books is no longer folded into that
+        lot — it posts a standalone stock move on the correction's own date. The receipt
+        keeps its original quantity; the final balance is unchanged (50 + 20 − 8 = 62),
+        only the timing of the −8 differs (which is what keeps intervening sales costed —
+        see test_decrease_after_sale_keeps_sale_costed)."""
         _opening(qty="50", value="500")
         _receipt("00НФ-000600", date(2024, 11, 5), qty="20", line_sum="200")
         _receipt_correction(
@@ -244,13 +250,38 @@ class OrphanReceiptCorrectionTests(TestCase):
             qty="12", qty_before="20", line_sum="120", sum_before="200",  # receipt 20 → 12
         )
 
-        self.assertEqual(orphan_receipt_corrections(code=CODE), {})  # not an orphan
+        self.assertEqual(
+            receipt_corrections(code=CODE),
+            {("00НФ-000601", date(2024, 11, 10), CODE): [Decimal("-8"), Decimal("-80")]},
+        )
 
         s = build_product_ledger(CODE)["summary"]
+        self.assertEqual(s["purchase_qty"], Decimal("20"))        # receipt stays 20, not folded to 12
+        self.assertEqual(s["rcorr_out_qty"], Decimal("8"))        # −8 posts as a write-off
         self.assertEqual(s["rcorr_in_qty"], Decimal("0"))
-        self.assertEqual(s["rcorr_out_qty"], Decimal("0"))
-        self.assertEqual(s["purchase_qty"], Decimal("12"))        # 20 folded down to 12
-        self.assertEqual(s["leftover_qty"], Decimal("62"))        # 50 + 12, not 50+12−8
+        self.assertEqual(s["leftover_qty"], Decimal("62"))        # 50 + 20 − 8
+
+    def test_decrease_after_sale_keeps_sale_costed(self):
+        """The reported «продажи без себестоимости» bug: a receipt is sold out, then a later
+        «Корректировка поступления» cuts that receipt. Folding the −3 back to the receipt's
+        date shrank the lot under the earlier sale, costing 3 units at zero. Dating the
+        correction to itself keeps the sale fully costed; the −3 becomes a later write-off
+        (which now finds no stock left to draw)."""
+        _receipt("00НФ-000700", date(2024, 8, 7), qty="10", line_sum="1000")   # 10 @ 100
+        _sale("00НФ-000800", date(2024, 9, 1), qty="10", line_sum="2000")      # sell all 10
+        _receipt_correction(
+            number="00НФ-000043", d=date(2024, 12, 10),
+            corrected_number="00НФ-000700", corrected_date=date(2024, 8, 7),
+            qty="7", qty_before="10",                                          # receipt 10 → 7
+        )
+
+        s = build_product_ledger(CODE)["summary"]
+        self.assertEqual(s["shortfall_qty"], Decimal("0"))        # the sale is fully costed — the fix
+        self.assertEqual(s["cogs"], Decimal("1000"))              # 10 × 100, not 7 × 100
+        self.assertEqual(s["revenue"], Decimal("2000"))
+        self.assertEqual(s["rcorr_out_qty"], Decimal("3"))        # the −3 posts later as a write-off
+        self.assertEqual(s["writeoff_shortfall_qty"], Decimal("3"))  # nothing left for it to draw
+        self.assertEqual(s["leftover_qty"], Decimal("0"))
 
 
 class CommissionReportCostingTests(TestCase):

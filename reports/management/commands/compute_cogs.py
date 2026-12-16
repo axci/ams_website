@@ -14,23 +14,25 @@ lives in :mod:`reports.costing` (no DB). In outline:
 
 1. **Freight** — distribute each «Дополнительные расходы» document's total over its
    goods lines by value, keyed to a receipt line by (receipt number, date, code).
-2. **Corrections** — net each receipt correction's quantity/sum delta by the same key
-   (folded into the matching receipt lot in step 3).
+2. **Receipt corrections** — net each «Корректировка поступления» quantity/sum delta by
+   the correction's own (number, date, code); applied as a fresh stock move on the
+   correction's date (steps 3–4), NOT folded back into the corrected receipt — folding
+   moved the delta retroactively and starved the intervening sales of cost.
 3. **Inbound lots** — opening balances «Ввод начальных остатков» (the earliest lots,
    at their stated value), receipt goods lines (landed cost = line value + the
-   receipt's own expense lines + the freight from step 1 ± the delta from step 2),
-   inventory-count surplus («Оприходование»), plus goods that re-enter the pool from a
-   correction of an absent («не проведён») document — a «Корректировка реализации» that
-   cut an un-posted sale's quantity (back at average landed cost) or a «Корректировка
-   поступления» that raised an un-posted receipt's quantity (at its own value).
+   receipt's own expense lines + the freight from step 1), inventory-count surplus
+   («Оприходование»), plus goods that enter the pool from a correction: a «Корректировка
+   реализации» that cut an absent («не проведён») sale's quantity (back at average landed
+   cost) or a «Корректировка поступления» that raised a receipt's quantity (at its own
+   value, on the correction's date).
 4. **Outbound draws** — revenue sales (direct «Продажа покупателю» AND commission buyouts
    «Выкуп комиссионером») and «Отчёт комиссионера» rows (the agent's actual sales of
    consigned goods) costed → a profit row; plus write-offs (stock «Списание», «Списание на
-   расходы», and a «Корректировка поступления» that cut an un-posted receipt's quantity)
-   that consume lots but produce no row, and extra units a «Корректировка реализации» added
-   to an un-posted sale booked as a sale. «Передача на комиссию» is only a stock hand-off —
-   the goods stay in the pool until the agent reports them sold — and «Перемещение» /
-   «Возврат от комиссионера» are stock-neutral, so none of these draw.
+   расходы», and a «Корректировка поступления» that cut a receipt's quantity, on the
+   correction's date) that consume lots but produce no row, and extra units a «Корректировка
+   реализации» added to an absent sale booked as a sale. «Передача на комиссию» is only a
+   stock hand-off — the goods stay in the pool until the agent reports them sold — and
+   «Перемещение» / «Возврат от комиссионера» are stock-neutral, so none of these draw.
 5. **Replay** per product ``code`` in date order → a FIFO COGS per sale line.
 
 See [[profit-report]] for the costing decisions and their caveats (notably the
@@ -48,9 +50,8 @@ from reports.cogs_assembly import (
     assemble_inbound,
     assemble_outbound,
     assemble_transforms,
-    correction_deltas,
-    orphan_receipt_corrections,
     orphan_sales_corrections,
+    receipt_corrections,
     sales_correction_deltas,
 )
 from reports.costing import CostResult, Draw, Lot, run_fifo
@@ -69,12 +70,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts):
         freight, orphan_freight = addexpense_freight()
-        corr = correction_deltas()
         orphan_corr = orphan_sales_corrections()
-        orphan_rcorr = orphan_receipt_corrections()
+        rcorr = receipt_corrections()
 
         inbound = assemble_inbound(
-            freight, corr, orphan_corr=orphan_corr, orphan_rcorr=orphan_rcorr,
+            freight, orphan_corr=orphan_corr, rcorr=rcorr,
         )
         lots = [
             Lot(code=r.code, date=r.date, rank=i, qty=r.qty, cost=r.cost)
@@ -83,7 +83,7 @@ class Command(BaseCommand):
 
         sales_corr = sales_correction_deltas()
         outbound, sale_no_code = assemble_outbound(
-            sales_corr=sales_corr, orphan_corr=orphan_corr, orphan_rcorr=orphan_rcorr,
+            sales_corr=sales_corr, orphan_corr=orphan_corr, rcorr=rcorr,
         )
         draws = []
         sales = []  # uid -> OutboundRecord
@@ -145,12 +145,12 @@ class Command(BaseCommand):
                 f"{len(orphan_corr)} документо-строк — возвращено на склад {back} ед., "
                 f"доп. продаж {extra} ед."
             )
-        if orphan_rcorr:
-            removed = sum((-v[0] for v in orphan_rcorr.values() if v[0] < 0), Decimal("0"))
-            added = sum((v[0] for v in orphan_rcorr.values() if v[0] > 0), Decimal("0"))
+        if rcorr:
+            removed = sum((-v[0] for v in rcorr.values() if v[0] < 0), Decimal("0"))
+            added = sum((v[0] for v in rcorr.values() if v[0] > 0), Decimal("0"))
             self.stdout.write(
-                f"Корректировки поступления без исходного поступления (не проведено): "
-                f"{len(orphan_rcorr)} документо-строк — списано со склада {removed} ед., "
+                f"Корректировки поступления (на дату корректировки): "
+                f"{len(rcorr)} документо-строк — списано со склада {removed} ед., "
                 f"оприходовано {added} ед."
             )
         if orphan_freight:
