@@ -1,0 +1,20 @@
+{% extends "admin/change_list.html" %}
+
+{% block object-tools-items %}
+  <li>
+    <a href="{% url 'admin:reports_addexpense_cogs_report' %}" class="addlink">Сформировать отчёт</a>
+  </li>
+  {{ block.super }}
+{% endblock %}
+
+{% block result_list %}
+  {% if extracost_totals %}
+  <div class="module" style="margin-bottom:1em; padding:10px 14px; line-height:1.8;">
+    <strong>Итого по фильтру</strong> — месяцев: {{ extracost_totals.months }}
+    &nbsp;·&nbsp; Доп. расходы в себестоимости: <strong style="color:#8d6e00;">{{ extracost_totals.extra_cogs|floatformat:2 }}</strong>
+    &nbsp;·&nbsp; Себестоимость продаж: <strong>{{ extracost_totals.cogs|floatformat:2 }}</strong>
+    &nbsp;·&nbsp; Доля: <strong>{{ extracost_totals.share }}%</strong>
+  </div>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

@@ -1,0 +1,96 @@
+{% extends "admin/base_site.html" %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+  .xc-report th, .xc-report td { padding: 4px 12px; white-space: nowrap; }
+  .xc-report td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .xc-report td.lbl { text-align: left; white-space: normal; }
+  .xc-report thead th { background: #4472C4; color: #fff; }
+  .xc-report tr.total td { font-weight: 700; border-top: 2px solid #808080; background: #D9E1F2; }
+  .xc-report tbody tr:nth-child(even) td { background: rgba(0,0,0,.025); }
+  .xc-extra { color: #8d6e00; font-weight: 600; }
+  .xc-form label { font-weight: 600; }
+  .xc-form select, .xc-form input { margin-right: 14px; }
+  .xc-note { margin: .6em 0; color: #555; }
+</style>
+{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">Главная</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:reports_extracostincogs_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; По месяцам
+</div>
+{% endblock %}
+
+{% block content %}
+<p class="xc-note" style="font-size:1.03em;">
+  Сумма дополнительных расходов (доп. расходы по поступлениям + строки расходов в приходных накладных),
+  вошедших в себестоимость проданного товара, по месяцам продажи. Себестоимость — по FIFO.
+</p>
+
+<form method="get" class="xc-form">
+  <fieldset class="module aligned" style="padding:10px 14px; line-height:2.4;">
+    <label for="id_year">Год:</label>
+    <select name="year" id="id_year">
+      <option value="">— все —</option>
+      {% for y in years %}
+        <option value="{{ y }}" {% if filters.year == y %}selected{% endif %}>{{ y }}</option>
+      {% endfor %}
+    </select>
+    <label for="id_date_from">Период с:</label>
+    <input type="date" name="date_from" id="id_date_from" value="{{ filters.date_from }}">
+    <label for="id_date_to">по:</label>
+    <input type="date" name="date_to" id="id_date_to" value="{{ filters.date_to }}">
+    <input type="submit" value="Показать" class="default">
+    <button type="submit" name="format" value="xlsx">Скачать в Excel</button>
+  </fieldset>
+</form>
+
+{% if rows %}
+<div class="module" style="margin:1em 0; padding:10px 14px; line-height:1.8;">
+  <strong>Итого за {{ totals.months }} мес.</strong>
+  &nbsp;·&nbsp; Доп. расходы в себестоимости: <strong class="xc-extra">{{ totals.extra_cogs_disp }}</strong>
+  &nbsp;·&nbsp; Себестоимость продаж: <strong>{{ totals.cogs_disp }}</strong>
+  &nbsp;·&nbsp; Доля: <strong>{{ totals.share }}%</strong>
+</div>
+
+<div class="results" style="margin-top:.4em;">
+  <table class="xc-report">
+    <thead>
+      <tr>
+        <th class="lbl">Год</th>
+        <th class="lbl">Месяц</th>
+        <th class="num">Доп. расходы в себест.</th>
+        <th class="num">Себестоимость продаж</th>
+        <th class="num">Доля, %</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="lbl">{{ row.year }}</td>
+        <td class="lbl">{{ row.month_name }}</td>
+        <td class="num xc-extra">{{ row.extra_cogs_disp }}</td>
+        <td class="num">{{ row.cogs_disp }}</td>
+        <td class="num">{{ row.share }}%</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total">
+        <td class="lbl" colspan="2">Итого</td>
+        <td class="num">{{ totals.extra_cogs_disp }}</td>
+        <td class="num">{{ totals.cogs_disp }}</td>
+        <td class="num">{{ totals.share }}%</td>
+      </tr>
+    </tfoot>
+  </table>
+</div>
+{% else %}
+<p class="xc-note" style="font-size:1.05em; margin-top:1em;">
+  За выбранный период данных нет. Проверьте год/период — а если данные ожидаются, пересчитайте себестоимость (compute_cogs).
+</p>
+{% endif %}
+{% endblock %}

@@ -1145,3 +1145,46 @@ class InventoryMovement(models.Model):
 
     def __str__(self):
         return f"{self.get_movement_type_display()} {self.number} {self.code}: {self.quantity} / {self.value}"
+
+
+class ExtraCostInCogs(models.Model):
+    """«Дополнительные расходы» embedded in the cost of goods sold, per calendar month —
+    a standalone materialized report produced by ``compute_cogs`` in the same FIFO
+    replay that rebuilds :class:`ProfitEntry` (it does not alter any other report).
+
+    ``extra_cogs`` is the add-on portion of that month's COGS: a receipt lot's landed
+    cost beyond the base goods value — the receipt's own expense lines
+    (``ReceiptLine.is_expense``) **plus** «Дополнительные расходы» documents
+    (:class:`AddExpense`), both already isolated per lot in
+    :mod:`reports.cogs_assembly`. The FIFO engine carries that component through every
+    draw (and through kitting), so a sale recognizes its add-on cost in the **month of
+    sale**. ``cogs`` is the whole FIFO COGS for the month, kept so the report can show
+    the add-on share.
+
+    One row per (``year``, ``month``); the table is rebuilt on each ``compute_cogs``
+    run (delete-all + bulk_create), like the other materialized reports.
+    """
+
+    year = models.PositiveIntegerField("год", db_index=True)
+    month = models.PositiveSmallIntegerField("месяц")
+    extra_cogs = models.DecimalField(
+        "доп. расходы в себестоимости", max_digits=18, decimal_places=2, default=0,
+        help_text="Доп. расходы (доп. расходы по поступлениям + строки расходов в "
+        "приходных накладных) в себестоимости проданного за месяц.",
+    )
+    cogs = models.DecimalField(
+        "себестоимость продаж (FIFO)", max_digits=18, decimal_places=2, default=0,
+        help_text="Вся себестоимость проданного за месяц (для доли доп. расходов).",
+    )
+    computed_at = models.DateTimeField("рассчитано", db_index=True)
+
+    class Meta:
+        verbose_name = "доп. расходы в себестоимости за месяц"
+        verbose_name_plural = "Доп. расходы в себестоимости (по месяцам)"
+        ordering = ["-year", "-month"]
+        constraints = [
+            models.UniqueConstraint(fields=["year", "month"], name="uniq_extracost_year_month"),
+        ]
+
+    def __str__(self):
+        return f"{self.year}-{self.month:02d}: {self.extra_cogs} из {self.cogs}"

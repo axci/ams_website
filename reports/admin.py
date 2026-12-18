@@ -26,6 +26,9 @@ from .product_ledger import build_product_ledger_xlsx, resolve_codes
 from .inventory_report import build_inventory_rows, build_inventory_xlsx
 from .inventory_report import filter_options as inventory_filter_options
 from .inventory_report import summary_years as inventory_summary_years
+from .addexpense_cogs_report import build_rows as build_addexpense_cogs_rows
+from .addexpense_cogs_report import build_xlsx as build_addexpense_cogs_xlsx
+from .addexpense_cogs_report import summary_years as addexpense_cogs_years
 from .models import (
     AddExpense,
     AddExpenseLine,
@@ -33,6 +36,7 @@ from .models import (
     CashflowDocument,
     CommissionReport,
     CommissionReportLine,
+    ExtraCostInCogs,
     InventoryMovement,
     Kitting,
     KittingLine,
@@ -924,6 +928,100 @@ class InventoryMovementAdmin(admin.ModelAdmin):
         except (AttributeError, KeyError):
             return response  # e.g. a redirect from an invalid filter
         response.context_data["inventory_totals"] = _inventory_totals(qs)
+        return response
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+def _extracost_totals(qs):
+    """Grand total of the add-on cost in COGS and the whole COGS over the changelist
+    queryset, with the add-on share (%)."""
+    a = qs.aggregate(extra=Sum("extra_cogs"), cogs=Sum("cogs"))
+    extra = a["extra"] or 0
+    cogs = a["cogs"] or 0
+    share = round(float(extra) / float(cogs) * 100, 1) if cogs else 0
+    return {"months": qs.count(), "extra_cogs": extra, "cogs": cogs, "share": share}
+
+
+@admin.register(ExtraCostInCogs)
+class ExtraCostInCogsAdmin(admin.ModelAdmin):
+    """«Дополнительные расходы» embedded in the cost of goods sold, per month —
+    a standalone materialized report rebuilt by `compute_cogs` alongside the profit
+    report (it does not change any other report). Read-only. The changelist lists the
+    months; «Сформировать отчёт» opens the report with a year/period filter and an
+    Excel export. ``extra_cogs`` combines the receipts' own expense lines and
+    «Дополнительные расходы» documents, recognized in the month each item is sold."""
+
+    change_list_template = "admin/reports/extracostincogs/change_list.html"
+    list_display = ("year", "month", "extra_cogs", "cogs", "computed_at")
+    list_filter = ("year",)
+    ordering = ("-year", "-month")
+    readonly_fields = ("year", "month", "extra_cogs", "cogs", "computed_at")
+    show_full_result_count = False
+
+    def get_urls(self):
+        custom = [
+            path(
+                "report/",
+                self.admin_site.admin_view(self.report_view),
+                name="reports_addexpense_cogs_report",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def report_view(self, request):
+        """Monthly add-on-in-COGS report, on-screen or .xlsx. Optional year / date-range
+        filter; with none it shows every month."""
+        xlsx_ct = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+        year_raw = (request.GET.get("year") or "").strip()
+        filters = {
+            "date_from": parse_report_date(request.GET.get("date_from")),
+            "date_to": parse_report_date(request.GET.get("date_to")),
+            "year": int(year_raw) if year_raw.isdigit() else "",
+        }
+
+        if request.GET.get("format") == "xlsx":
+            data = build_addexpense_cogs_xlsx(filters)
+            parts = []
+            if filters["year"]:
+                parts.append(f"{filters['year']}")
+            if filters["date_from"]:
+                parts.append(f"from-{filters['date_from']}")
+            if filters["date_to"]:
+                parts.append(f"to-{filters['date_to']}")
+            fname = "add_expenses_in_cogs_" + ("_".join(parts) or "all") + ".xlsx"
+            response = HttpResponse(data, content_type=xlsx_ct)
+            response["Content-Disposition"] = f'attachment; filename="{fname}"'
+            return response
+
+        rows, totals = build_addexpense_cogs_rows(filters)
+        context = {
+            **self.admin_site.each_context(request),
+            "title": "Доп. расходы в себестоимости продаж (по месяцам)",
+            "opts": self.model._meta,
+            "years": addexpense_cogs_years(),
+            "filters": {
+                "date_from": request.GET.get("date_from") or "",
+                "date_to": request.GET.get("date_to") or "",
+                "year": filters["year"],
+            },
+            "rows": rows,
+            "totals": totals,
+        }
+        return render(request, "admin/reports/extracostincogs/report.html", context)
+
+    def changelist_view(self, request, extra_context=None):
+        response = super().changelist_view(request, extra_context)
+        try:
+            qs = response.context_data["cl"].queryset
+        except (AttributeError, KeyError):
+            return response  # e.g. a redirect from an invalid filter
+        response.context_data["extracost_totals"] = _extracost_totals(qs)
         return response
 
     def has_add_permission(self, request):

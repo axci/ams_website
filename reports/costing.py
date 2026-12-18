@@ -78,7 +78,11 @@ def allocate(total, weights):
 @dataclass(frozen=True)
 class Lot:
     """An inbound quantity of a product available for sale, at a total ``cost``
-    (freight/corrections already folded in). ``rank`` breaks same-date ties."""
+    (freight/corrections already folded in). ``rank`` breaks same-date ties.
+    ``extra`` is the add-on portion contained in ``cost`` (a receipt's own expense
+    lines + «Дополнительные расходы» freight) — carried so the replay can report how
+    much of a sale's COGS is add-on cost; it is 0 for lots with no add-ons (opening
+    balances, surplus, corrections)."""
 
     code: str
     date: _date
@@ -86,10 +90,15 @@ class Lot:
     qty: Decimal
     cost: Decimal
     ref: str = ""  # source-document label, for the per-product cost-audit trace
+    extra: Decimal = Decimal("0")  # add-on (internal expenses + freight) within cost
 
     @property
     def unit_cost(self):
         return self.cost / self.qty if self.qty else Decimal("0")
+
+    @property
+    def extra_unit(self):
+        return self.extra / self.qty if self.qty else Decimal("0")
 
 
 @dataclass(frozen=True)
@@ -164,11 +173,14 @@ class WriteoffCost:
 @dataclass
 class CostResult:
     """FIFO outcome for one sale line. ``cogs`` covers ``costed_qty`` only; a
-    positive ``shortfall_qty`` means that many units had no lot (cost missing)."""
+    positive ``shortfall_qty`` means that many units had no lot (cost missing).
+    ``extra_cogs`` is the add-on (internal expenses + «Дополнительные расходы»
+    freight) portion contained in ``cogs``."""
 
     cogs: Decimal = Decimal("0.00")
     costed_qty: Decimal = Decimal("0")
     shortfall_qty: Decimal = Decimal("0")
+    extra_cogs: Decimal = Decimal("0.00")
 
 
 @dataclass
@@ -237,17 +249,21 @@ def _queue_balance(q):
 
 def _consume_fifo(q, need, want_trace):
     """Draw ``need`` units from FIFO queue ``q`` (a deque of ``[qty, unit_cost, ref,
-    date]``, or ``None``/empty). Returns ``(cost, costed_qty, shortfall, consumed)``;
-    ``consumed`` is a list of :class:`TraceConsume` when ``want_trace`` else ``[]``.
-    ``cost`` is NOT quantized (callers round). Mutates ``q`` in place."""
+    date, extra_unit]``, or ``None``/empty). Returns ``(cost, costed_qty, shortfall,
+    consumed, extra_cost)``; ``consumed`` is a list of :class:`TraceConsume` when
+    ``want_trace`` else ``[]``, and ``extra_cost`` is the add-on (internal expenses +
+    freight) portion contained in ``cost``. Neither ``cost`` nor ``extra_cost`` is
+    quantized (callers round). Mutates ``q`` in place."""
     need = _dec(need)
     cost = Decimal("0")
+    extra = Decimal("0")
     costed = Decimal("0")
     consumed = []
     while need > 0 and q:
         front = q[0]
         take = front[0] if front[0] < need else need
         cost += take * front[1]
+        extra += take * front[4]
         costed += take
         if want_trace:
             consumed.append(TraceConsume(
@@ -259,7 +275,7 @@ def _consume_fifo(q, need, want_trace):
         if front[0] <= 0:
             q.popleft()
     shortfall = need if need > 0 else Decimal("0")
-    return cost, costed, shortfall, consumed
+    return cost, costed, shortfall, consumed, extra
 
 
 def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None, writeoff_out=None):
@@ -305,7 +321,7 @@ def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None, writeoff
         if phase == 0:  # inbound lot
             if obj.qty > 0:
                 queues.setdefault(obj.code, deque()).append(
-                    [obj.qty, obj.unit_cost, obj.ref, obj.date]
+                    [obj.qty, obj.unit_cost, obj.ref, obj.date, obj.extra_unit]
                 )
             if want_trace:
                 bq, bc = _queue_balance(queues.get(obj.code))
@@ -318,10 +334,12 @@ def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None, writeoff
         if phase == 1:  # kitting transform — consume codes by FIFO, then produce
             stats.transforms += 1
             total_cost = Decimal("0")
+            total_extra = Decimal("0")
             for ccode, cqty in obj.consume:
-                cost, _costed, shortfall, consumed = _consume_fifo(
+                cost, _costed, shortfall, consumed, extra = _consume_fifo(
                     queues.get(ccode), cqty, want_trace)
                 total_cost += cost
+                total_extra += extra
                 stats.transform_shortfall_qty += shortfall
                 if want_trace:
                     bq, bc = _queue_balance(queues.get(ccode))
@@ -333,9 +351,15 @@ def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None, writeoff
                     ))
             produce = [(pc, _dec(pq)) for pc, pq in obj.produce if _dec(pq) > 0]
             splits = allocate(total_cost, [pq for _pc, pq in produce])
-            for (pcode, pqty), pcost in zip(produce, splits):
+            # Carry the consumed add-on cost forward across the produced lots the same
+            # way the total cost is split, so a kit built from freight-bearing
+            # components reports that add-on when it is later sold.
+            extra_splits = allocate(total_extra, [pq for _pc, pq in produce])
+            for (pcode, pqty), pcost, pextra in zip(produce, splits, extra_splits):
                 unit = pcost / pqty if pqty else Decimal("0")
-                queues.setdefault(pcode, deque()).append([pqty, unit, obj.ref, obj.date])
+                extra_unit = pextra / pqty if pqty else Decimal("0")
+                queues.setdefault(pcode, deque()).append(
+                    [pqty, unit, obj.ref, obj.date, extra_unit])
                 stats.assembled_lots += 1
                 stats.assembled_cost += pcost
                 if produced_out is not None:
@@ -353,11 +377,13 @@ def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None, writeoff
                     ))
             continue
         # phase 2: outbound draw — consume FIFO
-        cost, costed, shortfall, consumed = _consume_fifo(
+        cost, costed, shortfall, consumed, extra = _consume_fifo(
             queues.get(obj.code), obj.qty, want_trace)
         cost = cost.quantize(CENTS, ROUND_HALF_UP)
+        extra = extra.quantize(CENTS, ROUND_HALF_UP)
         if obj.is_sale:
-            results[obj.uid] = CostResult(cogs=cost, costed_qty=costed, shortfall_qty=shortfall)
+            results[obj.uid] = CostResult(
+                cogs=cost, costed_qty=costed, shortfall_qty=shortfall, extra_cogs=extra)
             stats.sale_lines += 1
             stats.sale_cogs += cost
             stats.sale_shortfall_qty += shortfall

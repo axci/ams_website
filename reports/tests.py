@@ -1,6 +1,6 @@
 """Tests for the FIFO profit/stock assembly.
 
-Four areas:
+Five areas:
 
 * **Orphaned sales corrections** — a «Корректировка реализации» of a sale absent from
   our mirror (an un-posted «не проведён» «Расходная накладная») was silently dropped,
@@ -26,6 +26,11 @@ Four areas:
   into :class:`reports.models.InventoryMovement` by ``compute_cogs``; plain «Перемещение»
   is cost-neutral and not recorded (:func:`reports.cogs_assembly.assemble_inventory_postings`,
   :class:`reports.costing.WriteoffCost`).
+
+* **Add-on cost in COGS, by month** — the add-on portion of a receipt lot's landed cost
+  (the receipt's own expense lines + «Дополнительные расходы» documents) is threaded
+  through the FIFO replay (and kitting) so each sale exposes it, then aggregated by month
+  of sale into :class:`reports.models.ExtraCostInCogs` by ``compute_cogs``.
 """
 from datetime import date
 from decimal import Decimal
@@ -46,11 +51,14 @@ from reports.cogs_assembly import (
     orphan_sales_corrections,
     receipt_corrections,
 )
-from reports.costing import Draw, Lot, WriteoffCost, run_fifo
+from reports.costing import Draw, Lot, Transform, WriteoffCost, run_fifo
 from reports.inventory_report import build_inventory_rows, is_prior_year_loss
 from reports.models import (
+    AddExpense,
+    AddExpenseLine,
     CommissionReport,
     CommissionReportLine,
+    ExtraCostInCogs,
     InventoryMovement,
     OpeningBalance,
     OpeningBalanceLine,
@@ -584,3 +592,129 @@ class InventoryReportAdminViewTests(TestCase):
         self.assertEqual(ws["B3"].value, "Номенклатура")
         self.assertEqual(ws["A4"].value, CODE)
         self.assertEqual(ws["B4"].value, f"Товар {CODE}")
+
+
+def _receipt_with_extra(number, d, qty, goods_sum, internal_exp="0", code=CODE):
+    """A purchase receipt with a goods line plus an optional internal expense line
+    (``is_expense=True``, e.g. freight booked on the приходная накладная itself)."""
+    rc = Receipt.objects.create(
+        number=number, date=d, operation_type=PURCHASE,
+        amount=Decimal(goods_sum) + Decimal(internal_exp),
+    )
+    ReceiptLine.objects.create(
+        receipt=rc, is_expense=False, code=code, quantity=Decimal(qty),
+        line_sum=Decimal(goods_sum), price=Decimal("0"),
+    )
+    if Decimal(internal_exp) != 0:
+        ReceiptLine.objects.create(
+            receipt=rc, is_expense=True, code="", quantity=Decimal("0"),
+            line_sum=Decimal(internal_exp), price=Decimal("0"),
+        )
+    return rc
+
+
+def _add_expense(number, d, amount, receipt_number, receipt_date, code=CODE):
+    """A «Дополнительные расходы» document attaching ``amount`` of freight to a receipt
+    line, keyed by (receipt_number, receipt_date, code)."""
+    doc = AddExpense.objects.create(number=number, date=d, amount=Decimal(amount))
+    AddExpenseLine.objects.create(
+        document=doc, is_expense=False, code=code, receipt_number=receipt_number,
+        receipt_date=receipt_date, line_sum=Decimal("1000"), quantity=Decimal("0"),
+    )
+    return doc
+
+
+class AddExpenseInCogsTests(TestCase):
+    """The add-on («Дополнительные расходы» + receipt expense lines) portion of a lot's
+    landed cost is threaded through the FIFO replay and aggregated into
+    :class:`ExtraCostInCogs` by month of sale."""
+
+    def test_engine_extra_cogs_is_proportional(self):
+        """A sale's ``extra_cogs`` is the add-on share of the lots it draws."""
+        lots = [Lot(code=CODE, date=date(2024, 8, 1), rank=0, qty=Decimal("100"),
+                    cost=Decimal("1200"), extra=Decimal("200"))]  # unit 12, extra_unit 2
+        draws = [Draw(code=CODE, date=date(2024, 8, 10), rank=0, qty=Decimal("25"),
+                      is_sale=True, uid=0)]
+        results, _stats = run_fifo(lots, draws)
+        self.assertEqual(results[0].cogs, Decimal("300.00"))       # 25 × 12
+        self.assertEqual(results[0].extra_cogs, Decimal("50.00"))  # 25 × 2
+
+    def test_engine_extra_threads_through_kitting(self):
+        """A kit built from a freight-bearing component carries the add-on cost, so its
+        sale reports it."""
+        comp = Lot(code="COMP", date=date(2024, 8, 1), rank=0, qty=Decimal("10"),
+                   cost=Decimal("100"), extra=Decimal("40"))
+        tf = Transform(date=date(2024, 8, 2), rank=0,
+                       consume=(("COMP", Decimal("10")),), produce=(("KIT", Decimal("5")),))
+        draw = Draw(code="KIT", date=date(2024, 8, 3), rank=0, qty=Decimal("5"),
+                    is_sale=True, uid=0)
+        results, _stats = run_fifo([comp], [draw], transforms=[tf])
+        self.assertEqual(results[0].cogs, Decimal("100.00"))        # all consumed cost
+        self.assertEqual(results[0].extra_cogs, Decimal("40.00"))   # all consumed add-on
+
+    def test_compute_cogs_splits_extra_by_month(self):
+        """End-to-end: a lot's base + internal expense line + «Дополнительные расходы»
+        freight is split across two sales in different months, add-on recognized in each
+        sale's month."""
+        # goods 1000 (100 ед.) + internal expense 100 + freight 200 → total 1300,
+        # extra 300; unit 13, extra_unit 3.
+        _receipt_with_extra("00НФ-000900", date(2024, 8, 1), qty="100",
+                            goods_sum="1000", internal_exp="100")
+        _add_expense("ДР-1", date(2024, 8, 2), amount="200",
+                     receipt_number="00НФ-000900", receipt_date=date(2024, 8, 1))
+        _sale("00НФ-001000", date(2024, 8, 10), qty="40", line_sum="2000")  # август
+        _sale("00НФ-001001", date(2024, 9, 5), qty="60", line_sum="3000")   # сентябрь
+
+        call_command("compute_cogs", stdout=StringIO())
+
+        aug = ExtraCostInCogs.objects.get(year=2024, month=8)
+        sep = ExtraCostInCogs.objects.get(year=2024, month=9)
+        self.assertEqual(aug.extra_cogs, Decimal("120.00"))  # 40 × 3
+        self.assertEqual(aug.cogs, Decimal("520.00"))        # 40 × 13
+        self.assertEqual(sep.extra_cogs, Decimal("180.00"))  # 60 × 3
+        self.assertEqual(sep.cogs, Decimal("780.00"))        # 60 × 13
+        # The whole add-on (100 ед. sold) flows through and never exceeds COGS.
+        self.assertEqual(aug.extra_cogs + sep.extra_cogs, Decimal("300.00"))
+        self.assertLessEqual(aug.extra_cogs + sep.extra_cogs, aug.cogs + sep.cogs)
+
+
+def _extra_month(year, month, extra, cogs):
+    return ExtraCostInCogs.objects.create(
+        year=year, month=month, extra_cogs=Decimal(extra), cogs=Decimal(cogs),
+        computed_at=timezone.now(),
+    )
+
+
+class AddExpenseInCogsAdminViewTests(TestCase):
+    """The monthly add-on-in-COGS admin report view + templates + .xlsx render."""
+
+    def setUp(self):
+        user = get_user_model().objects.create_superuser("admin2", "a2@example.com", "pw")
+        self.client = Client()
+        self.client.force_login(user)
+        self.url = reverse("admin:reports_addexpense_cogs_report")
+
+    def test_report_page_renders_without_data(self):
+        resp = self.client.get(self.url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Доп. расходы в себестоимости")  # the heading text
+
+    def test_report_page_renders_months(self):
+        _extra_month(2024, 8, "120", "520")
+        resp = self.client.get(self.url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Август")      # month name
+        self.assertContains(resp, "120.00")       # add-on cost formatted
+
+    def test_xlsx_export(self):
+        _extra_month(2024, 8, "120", "520")
+        resp = self.client.get(self.url, {"format": "xlsx"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("spreadsheetml", resp["Content-Type"])
+        self.assertTrue(resp["Content-Disposition"].endswith('.xlsx"'))
+
+        wb = openpyxl.load_workbook(BytesIO(resp.content))
+        ws = wb["По месяцам"]
+        self.assertEqual(ws["A3"].value, "Год")
+        self.assertEqual(ws["C3"].value, "Доп. расходы в себест.")
+        self.assertEqual(ws["A4"].value, 2024)

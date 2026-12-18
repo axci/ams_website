@@ -60,6 +60,7 @@ from reports.cogs_assembly import (
 from reports.costing import CostResult, Draw, Lot, run_fifo
 from reports.inventory_report import is_prior_year_loss
 from reports.models import (
+    ExtraCostInCogs,
     InventoryMovement,
     KittingLotCost,
     ProfitEntry,
@@ -86,7 +87,8 @@ class Command(BaseCommand):
             freight, orphan_corr=orphan_corr, rcorr=rcorr,
         )
         lots = [
-            Lot(code=r.code, date=r.date, rank=i, qty=r.qty, cost=r.cost)
+            Lot(code=r.code, date=r.date, rank=i, qty=r.qty, cost=r.cost,
+                extra=r.internal_exp + r.freight)
             for i, r in enumerate(inbound)
         ]
 
@@ -231,6 +233,26 @@ class Command(BaseCommand):
             + (f"; без себестоимости {inv_shortfall} ед." if inv_shortfall else "") + "."
         )
 
+        # Add-on («Дополнительные расходы») cost embedded in COGS, per month of sale —
+        # the standalone monthly report. res.extra_cogs is the add-on portion (receipt
+        # internal expense lines + «Дополнительные расходы» freight) of this sale's FIFO
+        # cost, recognized in the sale's month.
+        month_agg = {}  # (year, month) -> {"extra": Decimal, "cogs": Decimal}
+        for uid, r in enumerate(sales):
+            res = results.get(uid)
+            if res is None:
+                continue
+            key = (r.date.year, r.date.month)
+            m = month_agg.get(key)
+            if m is None:
+                m = month_agg[key] = {"extra": Decimal("0"), "cogs": Decimal("0")}
+            m["extra"] += res.extra_cogs
+            m["cogs"] += res.cogs
+        extra_total = sum((m["extra"] for m in month_agg.values()), Decimal("0"))
+        self.stdout.write(
+            f"Доп. расходы в себестоимости: {len(month_agg)} мес., всего {extra_total}."
+        )
+
         if opts["dry_run"]:
             self.stdout.write(self.style.SUCCESS(
                 f"Готово (dry-run): рассчитано бы {stats.sale_lines} строк прибыли. "
@@ -288,6 +310,14 @@ class Command(BaseCommand):
             for p in postings
         ]
 
+        # Materialize the monthly add-on-in-COGS report (standalone; one row per month).
+        extra_months = [
+            ExtraCostInCogs(
+                year=y, month=mo, extra_cogs=m["extra"], cogs=m["cogs"], computed_at=now,
+            )
+            for (y, mo), m in month_agg.items()
+        ]
+
         with transaction.atomic():
             deleted = ProfitEntry.objects.all().delete()[0]
             ProfitEntry.objects.bulk_create(entries, batch_size=1000)
@@ -297,8 +327,11 @@ class Command(BaseCommand):
             KittingLotCost.objects.bulk_create(lot_costs, batch_size=1000)
             InventoryMovement.objects.all().delete()
             InventoryMovement.objects.bulk_create(movements, batch_size=1000)
+            ExtraCostInCogs.objects.all().delete()
+            ExtraCostInCogs.objects.bulk_create(extra_months, batch_size=1000)
         self.stdout.write(self.style.SUCCESS(
             f"Готово: удалено {deleted} старых строк, записано {len(entries)} строк прибыли, "
-            f"{len(summary)} строк сводки (товар × год), {len(lot_costs)} партий комплектации "
-            f"и {len(movements)} движений запасов."
+            f"{len(summary)} строк сводки (товар × год), {len(lot_costs)} партий комплектации, "
+            f"{len(movements)} движений запасов и {len(extra_months)} строк доп. расходов "
+            f"в себестоимости (по месяцам)."
         ))
