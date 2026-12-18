@@ -26,6 +26,16 @@ HTML_ROW_LIMIT = 1000  # on-screen cap; the .xlsx export is never capped
 FILTER_FIELDS = ("organization", "warehouse")
 
 
+def is_prior_year_loss(comment):
+    """True when a write-off's document comment marks it as a loss from previous years
+    («убытки прошлых лет» and wording variants). Case-insensitive; matches when both
+    roots «убыт» and «прошл» are present, so it also catches «убыток прошлого года»,
+    «списание убытков прошлых периодов», etc. ``compute_cogs`` evaluates this once per
+    write-off and stores the result on ``InventoryMovement.prior_year_loss``."""
+    c = (comment or "").casefold()
+    return "убыт" in c and "прошл" in c
+
+
 def _filtered_qs(filters):
     from .models import InventoryMovement
 
@@ -78,6 +88,7 @@ def _blank_row(code):
         "post_qty": Decimal(0), "post_val": Decimal(0),
         "wos_qty": Decimal(0), "wos_val": Decimal(0),
         "woe_qty": Decimal(0), "woe_val": Decimal(0),
+        "ply_qty": Decimal(0), "ply_val": Decimal(0),   # «убытки прошлых лет» (both kinds)
         "shortfall": Decimal(0), "docs": 0,
     }
 
@@ -95,7 +106,7 @@ def build_inventory_rows(filters, limit=HTML_ROW_LIMIT):
     from .models import InventoryMovement
 
     qs = _filtered_qs(filters)
-    grouped = qs.values("code", "movement_type").annotate(
+    grouped = qs.values("code", "movement_type", "prior_year_loss").annotate(
         qty=Sum("quantity"), val=Sum("value"), short=Sum("shortfall_qty"),
         docs=Count("id"), _product=Max("product"),
     )
@@ -114,6 +125,12 @@ def build_inventory_rows(filters, limit=HTML_ROW_LIMIT):
         if mt == InventoryMovement.POSTING:
             row["post_qty"] += qv
             row["post_val"] += vv
+        elif g["prior_year_loss"]:
+            # A prior-year-loss write-off (either kind) — its own category, kept out of
+            # the ordinary «Списание» / «Списание на расходы» figures.
+            row["ply_qty"] += qv
+            row["ply_val"] += vv
+            row["shortfall"] += sv
         elif mt == InventoryMovement.WRITEOFF_STOCK:
             row["wos_qty"] += qv
             row["wos_val"] += vv
@@ -130,7 +147,7 @@ def build_inventory_rows(filters, limit=HTML_ROW_LIMIT):
             row["label"] = f"{row['code']} — {product}"
         else:
             row["label"] = row["code"] or product or EMPTY_LABEL
-        row["_tot"] = row["post_val"] + row["wos_val"] + row["woe_val"]
+        row["_tot"] = row["post_val"] + row["wos_val"] + row["woe_val"] + row["ply_val"]
         _decorate(row)
         rows.append(row)
     rows.sort(key=lambda r: (-r["_tot"], r["code"]))
@@ -141,7 +158,7 @@ def build_inventory_rows(filters, limit=HTML_ROW_LIMIT):
     totals = _blank_row("")
     for row in rows:  # uncapped totals
         for k in ("post_qty", "post_val", "wos_qty", "wos_val", "woe_qty", "woe_val",
-                  "shortfall", "docs"):
+                  "ply_qty", "ply_val", "shortfall", "docs"):
             totals[k] += row[k]
     _decorate(totals)
 
@@ -154,9 +171,9 @@ def build_inventory_rows(filters, limit=HTML_ROW_LIMIT):
 
 
 def _decorate(row):
-    for k in ("post_qty", "wos_qty", "woe_qty", "shortfall"):
+    for k in ("post_qty", "wos_qty", "woe_qty", "ply_qty", "shortfall"):
         row[k + "_disp"] = _qty(row[k])
-    for k in ("post_val", "wos_val", "woe_val"):
+    for k in ("post_val", "wos_val", "woe_val", "ply_val"):
         row[k + "_disp"] = _money(row[k])
 
 
@@ -175,6 +192,8 @@ _SUMMARY_COLUMNS = [
     ("Списание, себест.", "wos_val", _NUM_FMT, 16),
     ("Списание на расходы, кол-во", "woe_qty", _QTY_FMT, 22),
     ("Списание на расходы, себест.", "woe_val", _NUM_FMT, 22),
+    ("Убытки прошлых лет, кол-во", "ply_qty", _QTY_FMT, 22),
+    ("Убытки прошлых лет, себест.", "ply_val", _NUM_FMT, 22),
     ("Без себест., кол-во", "shortfall", _QTY_FMT, 16),
 ]
 
@@ -183,6 +202,7 @@ _DOC_COLUMNS = [
     ("Вид движения", 20), ("Номер", 18), ("Дата", 12), ("Код", 16),
     ("Номенклатура", 46), ("Склад", 22), ("Организация", 22),
     ("Количество", 13), ("Сумма / себест.", 16), ("Без себест.", 13),
+    ("Убытки прошл. лет", 15), ("Комментарий", 40),
 ]
 
 _THIN = Side(style="thin", color="BFBFBF")
@@ -274,11 +294,12 @@ def _write_documents_sheet(ws, qs):
             type_label.get(m.movement_type, m.movement_type), m.number, m.date.isoformat(),
             m.code, m.product, m.warehouse, m.organization,
             float(m.quantity), float(m.value), float(m.shortfall_qty),
+            "Да" if m.prior_year_loss else "", m.comment,
         ]
         for i, (val, (_title, _w)) in enumerate(zip(values, _DOC_COLUMNS), start=1):
             cell = ws.cell(row=r, column=i, value=val)
             cell.border = _THIN_BORDER
-            if i >= 8:  # numeric columns
+            if i in (8, 9, 10):  # numeric columns
                 cell.alignment = Alignment(horizontal="right")
                 cell.number_format = _QTY_FMT if i in (8, 10) else _NUM_FMT
         r += 1

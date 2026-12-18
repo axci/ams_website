@@ -11,6 +11,8 @@
   .inv-report tbody tr:nth-child(even) td { background: rgba(0,0,0,.025); }
   .inv-neg { color: #c62828; }
   .inv-pos { color: #2e7d32; }
+  .inv-ply { color: #8d6e00; }
+  .inv-report thead th.grp.ply { background: #8a6d00; }
   .inv-form label { font-weight: 600; }
   .inv-form select, .inv-form input { margin-right: 14px; }
   .inv-note { margin: .6em 0; color: #555; }
@@ -77,6 +79,7 @@
   &nbsp;·&nbsp; Оприходование: <strong class="inv-pos">{{ totals.post_val_disp }}</strong> ({{ totals.post_qty_disp }} ед.)
   &nbsp;·&nbsp; Списание: <strong class="inv-neg">{{ totals.wos_val_disp }}</strong> ({{ totals.wos_qty_disp }} ед.)
   &nbsp;·&nbsp; Списание на расходы: <strong class="inv-neg">{{ totals.woe_val_disp }}</strong> ({{ totals.woe_qty_disp }} ед.)
+  &nbsp;·&nbsp; Убытки прошлых лет: <strong class="inv-ply">{{ totals.ply_val_disp }}</strong> ({{ totals.ply_qty_disp }} ед.)
   {% if totals.shortfall %}
     &nbsp;·&nbsp; <span class="inv-neg">без себест.: {{ totals.shortfall_disp }} ед. (себестоимость списания неполная — нет партий FIFO)</span>
   {% endif %}
@@ -96,10 +99,12 @@
         <th class="grp" colspan="2">Оприходование</th>
         <th class="grp" colspan="2">Списание</th>
         <th class="grp" colspan="2">Списание на расходы</th>
+        <th class="grp ply" colspan="2">Убытки прошлых лет</th>
         <th class="num" rowspan="2">Без себест.</th>
       </tr>
       <tr>
         <th class="num">Кол-во</th><th class="num">Сумма</th>
+        <th class="num">Кол-во</th><th class="num">Себест.</th>
         <th class="num">Кол-во</th><th class="num">Себест.</th>
         <th class="num">Кол-во</th><th class="num">Себест.</th>
       </tr>
@@ -114,6 +119,8 @@
         <td class="num">{{ row.wos_val_disp }}</td>
         <td class="num">{{ row.woe_qty_disp }}</td>
         <td class="num">{{ row.woe_val_disp }}</td>
+        <td class="num">{{ row.ply_qty_disp }}</td>
+        <td class="num inv-ply">{{ row.ply_val_disp }}</td>
         <td class="num {% if row.shortfall %}inv-neg{% endif %}">{{ row.shortfall_disp }}</td>
       </tr>
       {% endfor %}
@@ -127,6 +134,8 @@
         <td class="num">{{ totals.wos_val_disp }}</td>
         <td class="num">{{ totals.woe_qty_disp }}</td>
         <td class="num">{{ totals.woe_val_disp }}</td>
+        <td class="num">{{ totals.ply_qty_disp }}</td>
+        <td class="num">{{ totals.ply_val_disp }}</td>
         <td class="num {% if totals.shortfall %}inv-neg{% endif %}">{{ totals.shortfall_disp }}</td>
       </tr>
     </tfoot>

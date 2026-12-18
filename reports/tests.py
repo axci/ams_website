@@ -45,7 +45,7 @@ from reports.cogs_assembly import (
     receipt_corrections,
 )
 from reports.costing import Draw, Lot, WriteoffCost, run_fifo
-from reports.inventory_report import build_inventory_rows
+from reports.inventory_report import build_inventory_rows, is_prior_year_loss
 from reports.models import (
     CommissionReport,
     CommissionReportLine,
@@ -384,11 +384,12 @@ class CommissionReportCostingTests(TestCase):
         self.assertEqual(pairs[0][1][0]["code"], "012289")
 
 
-def _stock_adjustment(number, d, direction, lines, warehouse="Основной", organization="ООО"):
+def _stock_adjustment(number, d, direction, lines, warehouse="Основной",
+                      organization="ООО", comment=""):
     """`lines` = [(code, quantity, line_sum)]. For «Списание» (out) line_sum is 0."""
     doc = StockAdjustment.objects.create(
         direction=direction, number=number, date=d, warehouse=warehouse,
-        organization=organization,
+        organization=organization, comment=comment,
         amount=sum((Decimal(s) for _c, _q, s in lines), Decimal("0")),
     )
     for c, q, s in lines:
@@ -399,11 +400,11 @@ def _stock_adjustment(number, d, direction, lines, warehouse="Основной",
     return doc
 
 
-def _transfer_writeoff(number, d, lines, warehouse="Основной", organization="ООО"):
+def _transfer_writeoff(number, d, lines, warehouse="Основной", organization="ООО", comment=""):
     """«Списание на расходы» — `lines` = [(code, quantity)] (the feed has no value)."""
     doc = Transfer.objects.create(
         operation_type=Transfer.WRITEOFF, number=number, date=d,
-        warehouse_from=warehouse, organization=organization,
+        warehouse_from=warehouse, organization=organization, comment=comment,
     )
     for c, q in lines:
         TransferLine.objects.create(
@@ -495,6 +496,45 @@ class InventoryMovementReportTests(TestCase):
         TransferLine.objects.create(document=t, code=CODE, quantity=Decimal("5"))
         call_command("compute_cogs", stdout=StringIO())
         self.assertEqual(InventoryMovement.objects.count(), 0)
+
+    def test_is_prior_year_loss_matching(self):
+        """The «убыт…прошл» rule matches wording variants, case-insensitively."""
+        self.assertTrue(is_prior_year_loss("Списание убытков прошлых лет"))
+        self.assertTrue(is_prior_year_loss("УБЫТОК ПРОШЛОГО ГОДА"))
+        self.assertTrue(is_prior_year_loss("убытки прошлых периодов"))
+        self.assertFalse(is_prior_year_loss("обычное списание брака"))
+        self.assertFalse(is_prior_year_loss(""))
+        self.assertFalse(is_prior_year_loss(None))
+
+    def test_prior_year_loss_split_into_own_category(self):
+        """A write-off whose comment says «убытки прошлых лет» is flagged and pulled into
+        its own category (both kinds), out of the ordinary «Списание» / «Списание на
+        расходы» figures."""
+        _receipt("00НФ-000800", date(2024, 8, 1), qty="100", line_sum="1000")   # unit 10
+        _stock_adjustment("СП-A", date(2024, 8, 10), StockAdjustment.OUTFLOW,
+                          [(CODE, "4", "0")])                                     # ordinary
+        _stock_adjustment("СП-B", date(2024, 8, 11), StockAdjustment.OUTFLOW,
+                          [(CODE, "6", "0")], comment="Списание убытков прошлых лет")
+        _transfer_writeoff("ПЕР-A", date(2024, 8, 12), [(CODE, "5")],
+                           comment="убытки прошлых лет по инвентаризации")
+
+        call_command("compute_cogs", stdout=StringIO())
+
+        self.assertFalse(InventoryMovement.objects.get(number="СП-A").prior_year_loss)
+        ply_stock = InventoryMovement.objects.get(number="СП-B")
+        self.assertTrue(ply_stock.prior_year_loss)
+        self.assertEqual(ply_stock.value, Decimal("60"))        # 6 × 10
+        self.assertEqual(ply_stock.comment, "Списание убытков прошлых лет")
+        ply_exp = InventoryMovement.objects.get(number="ПЕР-A")
+        self.assertTrue(ply_exp.prior_year_loss)
+        self.assertEqual(ply_exp.value, Decimal("50"))          # 5 × 10
+
+        srows, totals, _meta = build_inventory_rows({})
+        row = next(r for r in srows if r["code"] == CODE)
+        self.assertEqual(row["wos_val"], Decimal("40"))         # only the ordinary СП-A (4×10)
+        self.assertEqual(row["woe_val"], Decimal("0"))          # ПЕР-A is prior-year → excluded
+        self.assertEqual(row["ply_val"], Decimal("110"))        # 60 + 50, both kinds combined
+        self.assertEqual(totals["ply_val"], Decimal("110"))
 
 
 def _movement(mtype, number, d, qty, value, shortfall="0", code=CODE):

@@ -1077,6 +1077,13 @@ class InventoryMovement(models.Model):
     cost is missing from ``value`` (goods written off before the opening-balance
     start), surfaced the same way the profit report surfaces «продажи без
     себестоимости»; it goes to zero once initial stock is loaded.
+
+    ``prior_year_loss`` flags a write-off whose document ``comment`` marks it as a
+    loss from previous years («убытки прошлых лет» — matched by
+    :func:`reports.inventory_report.is_prior_year_loss`). The report pulls these into
+    a separate «Убытки прошлых лет» category (across both write-off kinds), out of the
+    ordinary «Списание» / «Списание на расходы» figures, so current-period losses stay
+    clean. Always ``False`` for postings.
     """
 
     POSTING = "posting"
@@ -1113,6 +1120,15 @@ class InventoryMovement(models.Model):
         "количество без себестоимости", max_digits=15, decimal_places=3, default=0,
         help_text="Только для списаний: количество без партии FIFO (себестоимость не учтена).",
     )
+    comment = models.TextField(
+        "комментарий", blank=True, default="",
+        help_text="Комментарий документа 1С (по нему определяются «убытки прошлых лет»).",
+    )
+    prior_year_loss = models.BooleanField(
+        "убытки прошлых лет", default=False, db_index=True,
+        help_text="Списание, в комментарии которого указаны «убытки прошлых лет» "
+        "(вынесено в отдельную категорию отчёта, вне обычных списаний).",
+    )
     computed_at = models.DateTimeField("рассчитано", db_index=True)
 
     class Meta:
@@ -1124,6 +1140,7 @@ class InventoryMovement(models.Model):
             models.Index(fields=["date", "code"]),
             models.Index(fields=["organization", "date"]),
             models.Index(fields=["warehouse", "date"]),
+            models.Index(fields=["prior_year_loss", "date"]),
         ]
 
     def __str__(self):

@@ -14,6 +14,7 @@
     &nbsp;·&nbsp; Оприходование: <strong style="color:#2e7d32;">{{ inventory_totals.post_val|floatformat:2 }}</strong> ({{ inventory_totals.post_qty|floatformat:3 }} ед.)
     &nbsp;·&nbsp; Списание: <strong style="color:#c62828;">{{ inventory_totals.wos_val|floatformat:2 }}</strong> ({{ inventory_totals.wos_qty|floatformat:3 }} ед.)
     &nbsp;·&nbsp; Списание на расходы: <strong style="color:#c62828;">{{ inventory_totals.woe_val|floatformat:2 }}</strong> ({{ inventory_totals.woe_qty|floatformat:3 }} ед.)
+    &nbsp;·&nbsp; Убытки прошлых лет: <strong style="color:#8d6e00;">{{ inventory_totals.ply_val|floatformat:2 }}</strong> ({{ inventory_totals.ply_qty|floatformat:3 }} ед.)
     {% if inventory_totals.shortfall %}
     &nbsp;·&nbsp; <span style="color:#c62828;">без себест.: {{ inventory_totals.shortfall|floatformat:3 }} ед.</span>
     {% endif %}

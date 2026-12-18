@@ -799,18 +799,21 @@ class ProfitEntryAdmin(admin.ModelAdmin):
 
 
 def _inventory_totals(qs):
-    """Оприходование / списания totals (qty + value) for a queryset."""
-    def _agg(mt):
-        a = qs.filter(movement_type=mt).aggregate(qty=Sum("quantity"), val=Sum("value"))
+    """Оприходование / списания / убытки прошлых лет totals (qty + value). Prior-year
+    losses are pulled out of the ordinary write-off figures (across both kinds)."""
+    def _agg(sub):
+        a = sub.aggregate(qty=Sum("quantity"), val=Sum("value"))
         return a["qty"] or 0, a["val"] or 0
-    pq, pv = _agg(InventoryMovement.POSTING)
-    sq, sv = _agg(InventoryMovement.WRITEOFF_STOCK)
-    eq, ev = _agg(InventoryMovement.WRITEOFF_EXPENSE)
+    pq, pv = _agg(qs.filter(movement_type=InventoryMovement.POSTING))
+    sq, sv = _agg(qs.filter(movement_type=InventoryMovement.WRITEOFF_STOCK, prior_year_loss=False))
+    eq, ev = _agg(qs.filter(movement_type=InventoryMovement.WRITEOFF_EXPENSE, prior_year_loss=False))
+    lq, lv = _agg(qs.filter(prior_year_loss=True))
     return {
         "count": qs.count(),
         "post_qty": pq, "post_val": pv,
         "wos_qty": sq, "wos_val": sv,
         "woe_qty": eq, "woe_val": ev,
+        "ply_qty": lq, "ply_val": lv,
         "shortfall": qs.aggregate(s=Sum("shortfall_qty"))["s"] or 0,
     }
 
@@ -827,13 +830,14 @@ class InventoryMovementAdmin(admin.ModelAdmin):
 
     change_list_template = "admin/reports/inventorymovement/change_list.html"
     date_hierarchy = "date"
-    list_display = ("date", "movement_type", "number", "code", "product",
+    list_display = ("date", "movement_type", "prior_year_loss", "number", "code", "product",
                     "warehouse", "organization", "quantity", "value", "shortfall_qty")
-    list_filter = ("movement_type", "organization", "warehouse", "date")
-    search_fields = ("number", "code", "product")
+    list_filter = ("movement_type", "prior_year_loss", "organization", "warehouse", "date")
+    search_fields = ("number", "code", "product", "comment")
     ordering = ("-date", "number")
     readonly_fields = ("movement_type", "number", "date", "code", "product", "warehouse",
-                       "organization", "quantity", "value", "shortfall_qty", "computed_at")
+                       "organization", "quantity", "value", "shortfall_qty", "comment",
+                       "prior_year_loss", "computed_at")
     show_full_result_count = False
 
     def get_urls(self):

@@ -58,6 +58,7 @@ from reports.cogs_assembly import (
     sales_correction_deltas,
 )
 from reports.costing import CostResult, Draw, Lot, run_fifo
+from reports.inventory_report import is_prior_year_loss
 from reports.models import (
     InventoryMovement,
     KittingLotCost,
@@ -137,10 +138,12 @@ class Command(BaseCommand):
             key = (mtype, rec.number, rec.date, rec.code)
             agg = inv_agg.get(key)
             if agg is None:
+                # comment/prior_year_loss are document-level, so constant within a key.
                 agg = inv_agg[key] = {
                     "product": rec.product, "warehouse": rec.warehouse,
-                    "organization": rec.organization, "quantity": Decimal("0"),
-                    "value": Decimal("0"), "shortfall": Decimal("0"),
+                    "organization": rec.organization, "comment": rec.comment,
+                    "prior_year_loss": is_prior_year_loss(rec.comment),
+                    "quantity": Decimal("0"), "value": Decimal("0"), "shortfall": Decimal("0"),
                 }
             agg["quantity"] += wc.qty
             agg["value"] += wc.cost
@@ -210,16 +213,21 @@ class Command(BaseCommand):
 
         post_qty = sum((p["quantity"] for p in postings), Decimal("0"))
         post_val = sum((p["value"] for p in postings), Decimal("0"))
-        wo_stock = [a for (mt, *_r), a in inv_agg.items() if mt == InventoryMovement.WRITEOFF_STOCK]
-        wo_exp = [a for (mt, *_r), a in inv_agg.items() if mt == InventoryMovement.WRITEOFF_EXPENSE]
+        wo_stock = [a for (mt, *_r), a in inv_agg.items()
+                    if mt == InventoryMovement.WRITEOFF_STOCK and not a["prior_year_loss"]]
+        wo_exp = [a for (mt, *_r), a in inv_agg.items()
+                  if mt == InventoryMovement.WRITEOFF_EXPENSE and not a["prior_year_loss"]]
+        ply = [a for a in inv_agg.values() if a["prior_year_loss"]]  # both kinds
         wo_stock_cost = sum((a["value"] for a in wo_stock), Decimal("0"))
         wo_exp_cost = sum((a["value"] for a in wo_exp), Decimal("0"))
+        ply_cost = sum((a["value"] for a in ply), Decimal("0"))
         inv_shortfall = sum((a["shortfall"] for a in inv_agg.values()), Decimal("0"))
         self.stdout.write(
             "Движение запасов: "
             f"оприходование {len(postings)} документо-строк на {post_val} ({post_qty} ед.); "
             f"списание {len(wo_stock)} на {wo_stock_cost}; "
-            f"списание на расходы {len(wo_exp)} на {wo_exp_cost}"
+            f"списание на расходы {len(wo_exp)} на {wo_exp_cost}; "
+            f"убытки прошлых лет {len(ply)} на {ply_cost}"
             + (f"; без себестоимости {inv_shortfall} ед." if inv_shortfall else "") + "."
         )
 
@@ -263,7 +271,9 @@ class Command(BaseCommand):
                 movement_type=mt, number=number, date=d, code=c,
                 product=agg["product"], warehouse=agg["warehouse"],
                 organization=agg["organization"], quantity=agg["quantity"],
-                value=agg["value"], shortfall_qty=agg["shortfall"], computed_at=now,
+                value=agg["value"], shortfall_qty=agg["shortfall"],
+                comment=agg["comment"], prior_year_loss=agg["prior_year_loss"],
+                computed_at=now,
             )
             for (mt, number, d, c), agg in inv_agg.items()
         ]
@@ -272,7 +282,8 @@ class Command(BaseCommand):
                 movement_type=InventoryMovement.POSTING, number=p["number"], date=p["date"],
                 code=p["code"], product=p["product"], warehouse=p["warehouse"],
                 organization=p["organization"], quantity=p["quantity"], value=p["value"],
-                shortfall_qty=Decimal("0"), computed_at=now,
+                shortfall_qty=Decimal("0"), comment=p.get("comment", ""),
+                prior_year_loss=False, computed_at=now,
             )
             for p in postings
         ]

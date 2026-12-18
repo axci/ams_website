@@ -137,6 +137,7 @@ class OutboundRecord:
     revenue: Decimal = Decimal("0")
     corr_qty: Decimal = Decimal("0")      # sales-correction quantity delta
     corr_sum: Decimal = Decimal("0")      # sales-correction revenue delta
+    comment: str = ""                     # document comment (write-offs → «убытки прошлых лет»)
 
 
 # ---- freight & corrections (whole-table maps, optionally scoped to one code) ----
@@ -611,7 +612,7 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None, rcorr=None):
         so_qs = so_qs.filter(code=code)
     for row in so_qs.values(
         "document__number", "document__date", "document__warehouse",
-        "document__organization", "code", "product", "quantity",
+        "document__organization", "document__comment", "code", "product", "quantity",
     ).iterator(chunk_size=CHUNK):
         qty = _dec(row["quantity"])
         if qty > 0:
@@ -620,6 +621,7 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None, rcorr=None):
                 code=row["code"], date=row["document__date"], number=row["document__number"],
                 source=STOCKOUT, qty=qty, is_sale=False, product=row["product"],
                 warehouse=row["document__warehouse"], organization=row["document__organization"],
+                comment=row["document__comment"],
             ))
 
     # ... and «Списание на расходы» (transfer write-off to expenses). «Склад» is the
@@ -629,7 +631,7 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None, rcorr=None):
         wo_qs = wo_qs.filter(code=code)
     for row in wo_qs.values(
         "document__number", "document__date", "document__warehouse_from",
-        "document__organization", "code", "product", "quantity",
+        "document__organization", "document__comment", "code", "product", "quantity",
     ).iterator(chunk_size=CHUNK):
         qty = _dec(row["quantity"])
         if qty > 0:
@@ -638,6 +640,7 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None, rcorr=None):
                 code=row["code"], date=row["document__date"], number=row["document__number"],
                 source=WRITEOFF, qty=qty, is_sale=False, product=row["product"],
                 warehouse=row["document__warehouse_from"], organization=row["document__organization"],
+                comment=row["document__comment"],
             ))
 
     records.sort(key=lambda r: r.sortkey)
@@ -744,7 +747,8 @@ def assemble_inventory_postings(code=None):
         qs = qs.filter(code=code)
     for row in qs.values(
         "document__number", "document__date", "document__warehouse",
-        "document__organization", "code", "product", "quantity", "line_sum",
+        "document__organization", "document__comment", "code", "product",
+        "quantity", "line_sum",
     ).iterator(chunk_size=CHUNK):
         key = (row["document__number"], row["document__date"], row["code"])
         rec = agg.get(key)
@@ -754,6 +758,7 @@ def assemble_inventory_postings(code=None):
                 "code": row["code"], "product": row["product"],
                 "warehouse": row["document__warehouse"],
                 "organization": row["document__organization"],
+                "comment": row["document__comment"],
                 "quantity": Decimal("0"), "value": Decimal("0"),
             }
         rec["quantity"] += _dec(row["quantity"])
