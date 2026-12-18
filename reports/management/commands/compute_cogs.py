@@ -46,8 +46,11 @@ from django.utils import timezone
 
 from reports.cogs_assembly import (
     COMMISSION_SALE,
+    STOCKOUT,
+    WRITEOFF,
     addexpense_freight,
     assemble_inbound,
+    assemble_inventory_postings,
     assemble_outbound,
     assemble_transforms,
     orphan_sales_corrections,
@@ -55,7 +58,12 @@ from reports.cogs_assembly import (
     sales_correction_deltas,
 )
 from reports.costing import CostResult, Draw, Lot, run_fifo
-from reports.models import KittingLotCost, ProfitEntry, ProfitProductYear
+from reports.models import (
+    InventoryMovement,
+    KittingLotCost,
+    ProfitEntry,
+    ProfitProductYear,
+)
 from reports.profit_report import summarize_entries_by_code_year
 
 
@@ -103,7 +111,43 @@ class Command(BaseCommand):
         # and materialized so the per-product audit can replay a single code.
         transforms = assemble_transforms()
         produced = []
-        results, stats = run_fifo(lots, draws, transforms=transforms, produced_out=produced)
+        writeoffs = []  # WriteoffCost per write-off draw — for the inventory movement report
+        results, stats = run_fifo(
+            lots, draws, transforms=transforms,
+            produced_out=produced, writeoff_out=writeoffs,
+        )
+
+        # Inventory movements (materialized report), built from the same replay:
+        #   * write-offs «Списание» / «Списание на расходы» — at the FIFO cost just drawn,
+        #     mapped back to their source document by draw rank (= index into `outbound`);
+        #     a draw's rank uniquely identifies its OutboundRecord. Receipt-correction
+        #     write-offs (RECEIPT_CORR_OUT) are also captured by the collector but excluded
+        #     here — only the two inventory write-off kinds are inventory movements.
+        #   * postings «Оприходование» — valued by the 1С feed (no FIFO), added below.
+        writeoff_mtype = {
+            STOCKOUT: InventoryMovement.WRITEOFF_STOCK,
+            WRITEOFF: InventoryMovement.WRITEOFF_EXPENSE,
+        }
+        inv_agg = {}  # (movement_type, number, date, code) -> aggregated movement
+        for wc in writeoffs:
+            rec = outbound[wc.rank]
+            mtype = writeoff_mtype.get(rec.source)
+            if mtype is None:
+                continue
+            key = (mtype, rec.number, rec.date, rec.code)
+            agg = inv_agg.get(key)
+            if agg is None:
+                agg = inv_agg[key] = {
+                    "product": rec.product, "warehouse": rec.warehouse,
+                    "organization": rec.organization, "quantity": Decimal("0"),
+                    "value": Decimal("0"), "shortfall": Decimal("0"),
+                }
+            agg["quantity"] += wc.qty
+            agg["value"] += wc.cost
+            agg["shortfall"] += wc.shortfall
+            if not agg["product"] and rec.product:
+                agg["product"] = rec.product
+        postings = assemble_inventory_postings()
 
         revenue_total = sum((r.revenue for r in sales), Decimal("0"))
         comm_sales = [r for r in sales if r.source == COMMISSION_SALE]
@@ -164,6 +208,21 @@ class Command(BaseCommand):
                 f"(не сопоставляются с себестоимостью)."
             ))
 
+        post_qty = sum((p["quantity"] for p in postings), Decimal("0"))
+        post_val = sum((p["value"] for p in postings), Decimal("0"))
+        wo_stock = [a for (mt, *_r), a in inv_agg.items() if mt == InventoryMovement.WRITEOFF_STOCK]
+        wo_exp = [a for (mt, *_r), a in inv_agg.items() if mt == InventoryMovement.WRITEOFF_EXPENSE]
+        wo_stock_cost = sum((a["value"] for a in wo_stock), Decimal("0"))
+        wo_exp_cost = sum((a["value"] for a in wo_exp), Decimal("0"))
+        inv_shortfall = sum((a["shortfall"] for a in inv_agg.values()), Decimal("0"))
+        self.stdout.write(
+            "Движение запасов: "
+            f"оприходование {len(postings)} документо-строк на {post_val} ({post_qty} ед.); "
+            f"списание {len(wo_stock)} на {wo_stock_cost}; "
+            f"списание на расходы {len(wo_exp)} на {wo_exp_cost}"
+            + (f"; без себестоимости {inv_shortfall} ед." if inv_shortfall else "") + "."
+        )
+
         if opts["dry_run"]:
             self.stdout.write(self.style.SUCCESS(
                 f"Готово (dry-run): рассчитано бы {stats.sale_lines} строк прибыли. "
@@ -198,6 +257,26 @@ class Command(BaseCommand):
             for p in produced
         ]
 
+        # Materialize the inventory movement report (postings + costed write-offs).
+        movements = [
+            InventoryMovement(
+                movement_type=mt, number=number, date=d, code=c,
+                product=agg["product"], warehouse=agg["warehouse"],
+                organization=agg["organization"], quantity=agg["quantity"],
+                value=agg["value"], shortfall_qty=agg["shortfall"], computed_at=now,
+            )
+            for (mt, number, d, c), agg in inv_agg.items()
+        ]
+        movements += [
+            InventoryMovement(
+                movement_type=InventoryMovement.POSTING, number=p["number"], date=p["date"],
+                code=p["code"], product=p["product"], warehouse=p["warehouse"],
+                organization=p["organization"], quantity=p["quantity"], value=p["value"],
+                shortfall_qty=Decimal("0"), computed_at=now,
+            )
+            for p in postings
+        ]
+
         with transaction.atomic():
             deleted = ProfitEntry.objects.all().delete()[0]
             ProfitEntry.objects.bulk_create(entries, batch_size=1000)
@@ -205,7 +284,10 @@ class Command(BaseCommand):
             ProfitProductYear.objects.bulk_create(summary, batch_size=1000)
             KittingLotCost.objects.all().delete()
             KittingLotCost.objects.bulk_create(lot_costs, batch_size=1000)
+            InventoryMovement.objects.all().delete()
+            InventoryMovement.objects.bulk_create(movements, batch_size=1000)
         self.stdout.write(self.style.SUCCESS(
             f"Готово: удалено {deleted} старых строк, записано {len(entries)} строк прибыли, "
-            f"{len(summary)} строк сводки (товар × год) и {len(lot_costs)} партий комплектации."
+            f"{len(summary)} строк сводки (товар × год), {len(lot_costs)} партий комплектации "
+            f"и {len(movements)} движений запасов."
         ))

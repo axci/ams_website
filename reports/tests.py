@@ -1,6 +1,6 @@
 """Tests for the FIFO profit/stock assembly.
 
-Three areas:
+Four areas:
 
 * **Orphaned sales corrections** — a «Корректировка реализации» of a sale absent from
   our mirror (an un-posted «не проведён» «Расходная накладная») was silently dropped,
@@ -20,21 +20,36 @@ Three areas:
   sold when the agent reports them (Option A): «Передача на комиссию» and «Возврат от
   комиссионера» are stock-neutral (goods stay in the FIFO pool), «Выкуп комиссионером»
   is revenue, and «Отчёт комиссионера» `items` are the actual sales drawing FIFO.
+
+* **Inventory movement report** — «Оприходование» (valued by the 1С feed) and the
+  write-offs «Списание» / «Списание на расходы» (valued at FIFO cost) are materialized
+  into :class:`reports.models.InventoryMovement` by ``compute_cogs``; plain «Перемещение»
+  is cost-neutral and not recorded (:func:`reports.cogs_assembly.assemble_inventory_postings`,
+  :class:`reports.costing.WriteoffCost`).
 """
 from datetime import date
 from decimal import Decimal
+from io import StringIO
 
-from django.test import TestCase
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.test import Client, TestCase
+from django.urls import reverse
+from django.utils import timezone
 
 from reports.cogs_assembly import (
     PURCHASE,
     RETURN_FROM_COMMISSION,
+    assemble_inventory_postings,
     orphan_sales_corrections,
     receipt_corrections,
 )
+from reports.costing import Draw, Lot, WriteoffCost, run_fifo
+from reports.inventory_report import build_inventory_rows
 from reports.models import (
     CommissionReport,
     CommissionReportLine,
+    InventoryMovement,
     OpeningBalance,
     OpeningBalanceLine,
     Receipt,
@@ -45,6 +60,10 @@ from reports.models import (
     SaleLine,
     SalesCorrection,
     SalesCorrectionLine,
+    StockAdjustment,
+    StockAdjustmentLine,
+    Transfer,
+    TransferLine,
 )
 from reports.product_ledger import build_product_ledger
 
@@ -363,3 +382,154 @@ class CommissionReportCostingTests(TestCase):
         }]
         pairs, _skipped = build_objects(rows)
         self.assertEqual(pairs[0][1][0]["code"], "012289")
+
+
+def _stock_adjustment(number, d, direction, lines, warehouse="Основной", organization="ООО"):
+    """`lines` = [(code, quantity, line_sum)]. For «Списание» (out) line_sum is 0."""
+    doc = StockAdjustment.objects.create(
+        direction=direction, number=number, date=d, warehouse=warehouse,
+        organization=organization,
+        amount=sum((Decimal(s) for _c, _q, s in lines), Decimal("0")),
+    )
+    for c, q, s in lines:
+        StockAdjustmentLine.objects.create(
+            document=doc, code=c, product=f"Товар {c}", quantity=Decimal(q),
+            price=Decimal("0"), line_sum=Decimal(s),
+        )
+    return doc
+
+
+def _transfer_writeoff(number, d, lines, warehouse="Основной", organization="ООО"):
+    """«Списание на расходы» — `lines` = [(code, quantity)] (the feed has no value)."""
+    doc = Transfer.objects.create(
+        operation_type=Transfer.WRITEOFF, number=number, date=d,
+        warehouse_from=warehouse, organization=organization,
+    )
+    for c, q in lines:
+        TransferLine.objects.create(
+            document=doc, code=c, product=f"Товар {c}", quantity=Decimal(q),
+        )
+    return doc
+
+
+class InventoryMovementReportTests(TestCase):
+    """The inventory movement report: «Оприходование» valued by the feed, «Списание» and
+    «Списание на расходы» valued at FIFO cost, materialized by compute_cogs."""
+
+    def test_run_fifo_emits_writeoff_cost(self):
+        """The optional writeoff_out collector gets one WriteoffCost per write-off draw,
+        with the FIFO cost and the uncosted shortfall; the sales path is unaffected."""
+        lots = [Lot(code=CODE, date=date(2024, 8, 1), rank=0, qty=Decimal("100"), cost=Decimal("1000"))]
+        draws = [
+            Draw(code=CODE, date=date(2024, 8, 10), rank=0, qty=Decimal("15"), is_sale=False),
+            Draw(code="NOLOT", date=date(2024, 8, 11), rank=1, qty=Decimal("4"), is_sale=False),
+        ]
+        wo = []
+        _results, stats = run_fifo(lots, draws, writeoff_out=wo)
+        self.assertEqual(len(wo), 2)
+        self.assertTrue(all(isinstance(w, WriteoffCost) for w in wo))
+        by_code = {w.code: w for w in wo}
+        self.assertEqual(by_code[CODE].cost, Decimal("150.00"))      # 15 × 10
+        self.assertEqual(by_code[CODE].shortfall, Decimal("0"))
+        self.assertEqual(by_code["NOLOT"].cost, Decimal("0.00"))
+        self.assertEqual(by_code["NOLOT"].shortfall, Decimal("4"))   # no lot
+        self.assertEqual(stats.writeoff_cost, Decimal("150.00"))
+
+    def test_postings_aggregate_per_document_code(self):
+        """assemble_inventory_postings sums a document's lines of the same code into one
+        row with the feed value; only «Оприходование» (direction=in) is included."""
+        _stock_adjustment("ОПР-1", date(2024, 8, 5), StockAdjustment.INFLOW,
+                          [(CODE, "12", "180"), (CODE, "8", "120")])
+        _stock_adjustment("СП-1", date(2024, 8, 6), StockAdjustment.OUTFLOW, [(CODE, "5", "0")])
+        postings = assemble_inventory_postings()
+        self.assertEqual(len(postings), 1)   # the OUTFLOW doc is excluded
+        p = postings[0]
+        self.assertEqual((p["number"], p["code"]), ("ОПР-1", CODE))
+        self.assertEqual(p["quantity"], Decimal("20"))
+        self.assertEqual(p["value"], Decimal("300"))
+
+    def test_compute_cogs_materializes_movements(self):
+        """End-to-end: compute_cogs records a posting (feed value) and both write-off
+        kinds (FIFO cost), and the summary rolls them up per code."""
+        _receipt("00НФ-000600", date(2024, 8, 1), qty="100", line_sum="1000")   # unit 10
+        _stock_adjustment("ОПР-1", date(2024, 8, 5), StockAdjustment.INFLOW, [(CODE, "20", "300")])
+        _stock_adjustment("СП-1", date(2024, 8, 10), StockAdjustment.OUTFLOW, [(CODE, "15", "0")])
+        _transfer_writeoff("ПЕР-1", date(2024, 8, 15), [(CODE, "10")])
+
+        call_command("compute_cogs", stdout=StringIO())
+
+        rows = {(m.movement_type, m.number): m for m in InventoryMovement.objects.all()}
+        self.assertEqual(len(rows), 3)
+        post = rows[(InventoryMovement.POSTING, "ОПР-1")]
+        self.assertEqual((post.quantity, post.value), (Decimal("20"), Decimal("300")))
+        self.assertEqual((post.warehouse, post.organization), ("Основной", "ООО"))
+        wos = rows[(InventoryMovement.WRITEOFF_STOCK, "СП-1")]
+        self.assertEqual((wos.quantity, wos.value, wos.shortfall_qty),
+                         (Decimal("15"), Decimal("150"), Decimal("0")))   # 15 × 10
+        woe = rows[(InventoryMovement.WRITEOFF_EXPENSE, "ПЕР-1")]
+        self.assertEqual((woe.quantity, woe.value, woe.shortfall_qty),
+                         (Decimal("10"), Decimal("100"), Decimal("0")))   # 10 × 10
+
+        srows, totals, _meta = build_inventory_rows({})
+        srow = next(r for r in srows if r["code"] == CODE)
+        self.assertEqual(srow["post_val"], Decimal("300"))
+        self.assertEqual(srow["wos_val"], Decimal("150"))
+        self.assertEqual(srow["woe_val"], Decimal("100"))
+        self.assertEqual(totals["shortfall"], Decimal("0"))
+
+    def test_writeoff_without_lot_reports_shortfall(self):
+        """A «Списание» of a product with no stock is costed 0 and flagged as shortfall."""
+        _stock_adjustment("СП-2", date(2024, 8, 10), StockAdjustment.OUTFLOW, [(CODE, "7", "0")])
+        call_command("compute_cogs", stdout=StringIO())
+        m = InventoryMovement.objects.get(movement_type=InventoryMovement.WRITEOFF_STOCK)
+        self.assertEqual((m.quantity, m.value, m.shortfall_qty),
+                         (Decimal("7"), Decimal("0"), Decimal("7")))
+
+    def test_plain_transfer_not_recorded(self):
+        """Plain «Перемещение» (warehouse→warehouse) is cost-neutral — no movement row."""
+        _receipt("00НФ-000700", date(2024, 8, 1), qty="50", line_sum="500")
+        t = Transfer.objects.create(
+            operation_type=Transfer.TRANSFER, number="ПРМ-1", date=date(2024, 8, 9),
+            warehouse_from="A", warehouse_to="B",
+        )
+        TransferLine.objects.create(document=t, code=CODE, quantity=Decimal("5"))
+        call_command("compute_cogs", stdout=StringIO())
+        self.assertEqual(InventoryMovement.objects.count(), 0)
+
+
+def _movement(mtype, number, d, qty, value, shortfall="0", code=CODE):
+    return InventoryMovement.objects.create(
+        movement_type=mtype, number=number, date=d, code=code, product=f"Товар {code}",
+        warehouse="Основной", organization="ООО", quantity=Decimal(qty),
+        value=Decimal(value), shortfall_qty=Decimal(shortfall), computed_at=timezone.now(),
+    )
+
+
+class InventoryReportAdminViewTests(TestCase):
+    """The admin report view + templates + .xlsx export render (on SQLite, no 1С data)."""
+
+    def setUp(self):
+        user = get_user_model().objects.create_superuser("admin", "a@example.com", "pw")
+        self.client = Client()
+        self.client.force_login(user)
+        self.url = reverse("admin:reports_inventory_report")
+
+    def test_report_page_renders_empty_form(self):
+        resp = self.client.get(self.url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "Товар (код или название)")  # the filter form always shows
+
+    def test_report_page_renders_summary_with_data(self):
+        _movement(InventoryMovement.POSTING, "ОПР-1", date(2024, 8, 5), "20", "300")
+        _movement(InventoryMovement.WRITEOFF_STOCK, "СП-1", date(2024, 8, 10), "15", "150")
+        resp = self.client.get(self.url, {"all_products": "1"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, CODE)           # the product summary row
+        self.assertContains(resp, "300.00")       # posting value formatted
+
+    def test_xlsx_export(self):
+        _movement(InventoryMovement.POSTING, "ОПР-1", date(2024, 8, 5), "2", "20")
+        resp = self.client.get(self.url, {"all_products": "1", "format": "xlsx"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("spreadsheetml", resp["Content-Type"])
+        self.assertTrue(resp["Content-Disposition"].endswith('.xlsx"'))

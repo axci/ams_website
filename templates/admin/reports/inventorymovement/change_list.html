@@ -1,0 +1,23 @@
+{% extends "admin/change_list.html" %}
+
+{% block object-tools-items %}
+  <li>
+    <a href="{% url 'admin:reports_inventory_report' %}" class="addlink">Сформировать отчёт</a>
+  </li>
+  {{ block.super }}
+{% endblock %}
+
+{% block result_list %}
+  {% if inventory_totals %}
+  <div class="module" style="margin-bottom:1em; padding:10px 14px; line-height:1.8;">
+    <strong>Итого по фильтру</strong> — движений: {{ inventory_totals.count }}
+    &nbsp;·&nbsp; Оприходование: <strong style="color:#2e7d32;">{{ inventory_totals.post_val|floatformat:2 }}</strong> ({{ inventory_totals.post_qty|floatformat:3 }} ед.)
+    &nbsp;·&nbsp; Списание: <strong style="color:#c62828;">{{ inventory_totals.wos_val|floatformat:2 }}</strong> ({{ inventory_totals.wos_qty|floatformat:3 }} ед.)
+    &nbsp;·&nbsp; Списание на расходы: <strong style="color:#c62828;">{{ inventory_totals.woe_val|floatformat:2 }}</strong> ({{ inventory_totals.woe_qty|floatformat:3 }} ед.)
+    {% if inventory_totals.shortfall %}
+    &nbsp;·&nbsp; <span style="color:#c62828;">без себест.: {{ inventory_totals.shortfall|floatformat:3 }} ед.</span>
+    {% endif %}
+  </div>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

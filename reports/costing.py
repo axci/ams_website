@@ -145,6 +145,23 @@ class ProducedLot:
 
 
 @dataclass
+class WriteoffCost:
+    """The FIFO cost the replay assigned to one write-off draw (stock «Списание» or
+    «Списание на расходы»). ``compute_cogs`` collects these to materialize the
+    inventory movement report — the per-document cost that otherwise only shows up
+    aggregated in :class:`FifoStats`. ``rank`` is the draw's rank (the command sets
+    it to the draw's index in the outbound list, so it maps back to the source
+    document). ``shortfall`` is the quantity that had no lot (uncosted)."""
+
+    code: str
+    date: _date
+    rank: int
+    qty: Decimal
+    cost: Decimal
+    shortfall: Decimal = Decimal("0")
+
+
+@dataclass
 class CostResult:
     """FIFO outcome for one sale line. ``cogs`` covers ``costed_qty`` only; a
     positive ``shortfall_qty`` means that many units had no lot (cost missing)."""
@@ -245,7 +262,7 @@ def _consume_fifo(q, need, want_trace):
     return cost, costed, shortfall, consumed
 
 
-def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None):
+def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None, writeoff_out=None):
     """Replay ``lots`` (inbound), ``transforms`` (kitting) and ``draws`` (outbound)
     per code in date order.
 
@@ -265,6 +282,9 @@ def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None):
     If ``produced_out`` is a list, a :class:`ProducedLot` is appended for every lot
     a transform creates (with the cost the replay assigned it) — ``compute_cogs``
     materializes these for the single-code audit path.
+    If ``writeoff_out`` is a list, a :class:`WriteoffCost` is appended for every
+    write-off draw (``is_sale=False``) with the FIFO cost the replay assigned it —
+    ``compute_cogs`` materializes these for the inventory movement report.
     Passing none of the optional args leaves the behaviour and return value exactly
     as the plain costing path uses them.
     """
@@ -345,6 +365,11 @@ def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None):
             stats.writeoff_moves += 1
             stats.writeoff_cost += cost
             stats.writeoff_shortfall_qty += shortfall
+            if writeoff_out is not None:
+                writeoff_out.append(WriteoffCost(
+                    code=obj.code, date=obj.date, rank=rank, qty=obj.qty,
+                    cost=cost, shortfall=shortfall,
+                ))
         if want_trace:
             bq, bc = _queue_balance(queues.get(obj.code))
             trace.append(TraceEvent(

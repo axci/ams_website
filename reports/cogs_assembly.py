@@ -603,34 +603,41 @@ def assemble_outbound(code=None, sales_corr=None, orphan_corr=None, rcorr=None):
             revenue=agg["revenue"],
         ))
 
-    # Write-offs: stock «Списание» ...
+    # Write-offs: stock «Списание» ... (product/warehouse/organization carried so the
+    # inventory movement report can label and filter each movement; FIFO itself is
+    # company-wide per code and ignores them).
     so_qs = StockAdjustmentLine.objects.filter(document__direction=StockAdjustment.OUTFLOW)
     if code:
         so_qs = so_qs.filter(code=code)
     for row in so_qs.values(
-        "document__number", "document__date", "code", "quantity",
+        "document__number", "document__date", "document__warehouse",
+        "document__organization", "code", "product", "quantity",
     ).iterator(chunk_size=CHUNK):
         qty = _dec(row["quantity"])
         if qty > 0:
             records.append(OutboundRecord(
                 sortkey=(row["document__date"], 1, row["document__number"], row["code"]),
                 code=row["code"], date=row["document__date"], number=row["document__number"],
-                source=STOCKOUT, qty=qty, is_sale=False,
+                source=STOCKOUT, qty=qty, is_sale=False, product=row["product"],
+                warehouse=row["document__warehouse"], organization=row["document__organization"],
             ))
 
-    # ... and «Списание на расходы» (transfer write-off to expenses).
+    # ... and «Списание на расходы» (transfer write-off to expenses). «Склад» is the
+    # transfer's source warehouse (warehouse_to is meaningless for a write-off).
     wo_qs = TransferLine.objects.filter(document__operation_type=Transfer.WRITEOFF)
     if code:
         wo_qs = wo_qs.filter(code=code)
     for row in wo_qs.values(
-        "document__number", "document__date", "code", "quantity",
+        "document__number", "document__date", "document__warehouse_from",
+        "document__organization", "code", "product", "quantity",
     ).iterator(chunk_size=CHUNK):
         qty = _dec(row["quantity"])
         if qty > 0:
             records.append(OutboundRecord(
                 sortkey=(row["document__date"], 2, row["document__number"], row["code"]),
                 code=row["code"], date=row["document__date"], number=row["document__number"],
-                source=WRITEOFF, qty=qty, is_sale=False,
+                source=WRITEOFF, qty=qty, is_sale=False, product=row["product"],
+                warehouse=row["document__warehouse_from"], organization=row["document__organization"],
             ))
 
     records.sort(key=lambda r: r.sortkey)
@@ -717,3 +724,40 @@ def kitting_for_code(code):
                 source=KITTING, qty=qty, is_sale=False,
             ))
     return inbound, outbound
+
+
+# ---- inventory movement report ---------------------------------------------
+
+def assemble_inventory_postings(code=None):
+    """Return «Оприходование» (inventory-count surplus — ``StockAdjustment``
+    ``direction=in``) movements aggregated per ``(number, date, code)``, for the
+    inventory movement report. Unlike the write-offs — whose cost the FIFO replay
+    computes — a posting is valued directly by the 1С feed, so each row carries the
+    summed ``quantity`` and the summed feed ``value`` (Σ ``line_sum``) alongside
+    number/date/code/product/warehouse/organization. ``code`` restricts to one
+    product. (The write-off side of the report comes from the FIFO replay via
+    :class:`~reports.costing.WriteoffCost`, keyed back to the records built in
+    :func:`assemble_outbound`.)"""
+    agg = {}
+    qs = StockAdjustmentLine.objects.filter(document__direction=StockAdjustment.INFLOW)
+    if code:
+        qs = qs.filter(code=code)
+    for row in qs.values(
+        "document__number", "document__date", "document__warehouse",
+        "document__organization", "code", "product", "quantity", "line_sum",
+    ).iterator(chunk_size=CHUNK):
+        key = (row["document__number"], row["document__date"], row["code"])
+        rec = agg.get(key)
+        if rec is None:
+            rec = agg[key] = {
+                "number": row["document__number"], "date": row["document__date"],
+                "code": row["code"], "product": row["product"],
+                "warehouse": row["document__warehouse"],
+                "organization": row["document__organization"],
+                "quantity": Decimal("0"), "value": Decimal("0"),
+            }
+        rec["quantity"] += _dec(row["quantity"])
+        rec["value"] += _dec(row["line_sum"])
+        if not rec["product"] and row["product"]:
+            rec["product"] = row["product"]
+    return [r for r in agg.values() if r["quantity"] > 0]

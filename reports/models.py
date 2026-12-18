@@ -1052,4 +1052,79 @@ class ProfitProductYear(models.Model):
         ]
 
     def __str__(self):
-        return f"{self.sale_number} {self.code}: {self.revenue} − {self.cogs} = {self.profit}"
+        return f"{self.code} {self.year}: {self.revenue} − {self.cogs} = {self.profit}"
+
+
+class InventoryMovement(models.Model):
+    """One costed inventory movement — the materialized inventory movement report,
+    produced by ``compute_cogs`` in the same FIFO replay that rebuilds
+    :class:`ProfitEntry`. Covers the three 1С documents that change on-hand stock
+    outside purchases and sales:
+
+    * ``POSTING`` — «Оприходование» (inventory-count surplus, ``StockAdjustment``
+      ``direction=in``). Valued directly by the 1С feed (``value`` = Σ line sums).
+    * ``WRITEOFF_STOCK`` — «Списание» (inventory-count write-off, ``StockAdjustment``
+      ``direction=out``). ``value`` is the FIFO landed cost the replay drew.
+    * ``WRITEOFF_EXPENSE`` — «Списание на расходы» (``Transfer`` of that operation
+      type). ``value`` is the FIFO landed cost the replay drew.
+
+    Plain «Перемещение» (warehouse→warehouse) is cost-neutral and NOT recorded here.
+    One row per (``movement_type``, ``number``, ``date``, ``code``); denormalized (no
+    FK) so the report is a single fast ``GROUP BY``. The whole table is rebuilt on each
+    ``compute_cogs`` run (delete-all + bulk_create), like :class:`ProfitEntry`.
+
+    ``shortfall_qty`` (write-offs only) is the quantity that had no FIFO lot — its
+    cost is missing from ``value`` (goods written off before the opening-balance
+    start), surfaced the same way the profit report surfaces «продажи без
+    себестоимости»; it goes to zero once initial stock is loaded.
+    """
+
+    POSTING = "posting"
+    WRITEOFF_STOCK = "writeoff_stock"
+    WRITEOFF_EXPENSE = "writeoff_expense"
+    TYPE_CHOICES = [
+        (POSTING, "Оприходование"),
+        (WRITEOFF_STOCK, "Списание"),
+        (WRITEOFF_EXPENSE, "Списание на расходы"),
+    ]
+
+    movement_type = models.CharField(
+        "вид движения", max_length=20, choices=TYPE_CHOICES, db_index=True,
+    )
+    number = models.CharField("номер", max_length=32, blank=True, default="", db_index=True)
+    date = models.DateField("дата", db_index=True)
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С.",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    warehouse = models.CharField(
+        "склад", max_length=128, blank=True, default="", db_index=True,
+    )
+    organization = models.CharField(
+        "организация", max_length=128, blank=True, default="", db_index=True,
+    )
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    value = models.DecimalField(
+        "сумма (руб.)", max_digits=15, decimal_places=2, default=0,
+        help_text="Для оприходования — сумма из 1С; для списаний — себестоимость по FIFO.",
+    )
+    shortfall_qty = models.DecimalField(
+        "количество без себестоимости", max_digits=15, decimal_places=3, default=0,
+        help_text="Только для списаний: количество без партии FIFO (себестоимость не учтена).",
+    )
+    computed_at = models.DateTimeField("рассчитано", db_index=True)
+
+    class Meta:
+        verbose_name = "движение запасов"
+        verbose_name_plural = "Движение запасов (отчёт, FIFO)"
+        ordering = ["-date", "movement_type", "number", "id"]
+        indexes = [
+            models.Index(fields=["movement_type", "date"]),
+            models.Index(fields=["date", "code"]),
+            models.Index(fields=["organization", "date"]),
+            models.Index(fields=["warehouse", "date"]),
+        ]
+
+    def __str__(self):
+        return f"{self.get_movement_type_display()} {self.number} {self.code}: {self.quantity} / {self.value}"

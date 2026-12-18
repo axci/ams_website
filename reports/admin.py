@@ -23,6 +23,9 @@ from .profit_report import (
 )
 from .profit_report import parse_date as parse_report_date
 from .product_ledger import build_product_ledger_xlsx, resolve_codes
+from .inventory_report import build_inventory_rows, build_inventory_xlsx
+from .inventory_report import filter_options as inventory_filter_options
+from .inventory_report import summary_years as inventory_summary_years
 from .models import (
     AddExpense,
     AddExpenseLine,
@@ -30,6 +33,7 @@ from .models import (
     CashflowDocument,
     CommissionReport,
     CommissionReportLine,
+    InventoryMovement,
     Kitting,
     KittingLine,
     OpeningBalance,
@@ -785,6 +789,137 @@ class ProfitEntryAdmin(admin.ModelAdmin):
         except (AttributeError, KeyError):
             return response  # e.g. a redirect from an invalid filter
         response.context_data["profit_totals"] = _profit_totals(qs)
+        return response
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+def _inventory_totals(qs):
+    """Оприходование / списания totals (qty + value) for a queryset."""
+    def _agg(mt):
+        a = qs.filter(movement_type=mt).aggregate(qty=Sum("quantity"), val=Sum("value"))
+        return a["qty"] or 0, a["val"] or 0
+    pq, pv = _agg(InventoryMovement.POSTING)
+    sq, sv = _agg(InventoryMovement.WRITEOFF_STOCK)
+    eq, ev = _agg(InventoryMovement.WRITEOFF_EXPENSE)
+    return {
+        "count": qs.count(),
+        "post_qty": pq, "post_val": pv,
+        "wos_qty": sq, "wos_val": sv,
+        "woe_qty": eq, "woe_val": ev,
+        "shortfall": qs.aggregate(s=Sum("shortfall_qty"))["s"] or 0,
+    }
+
+
+@admin.register(InventoryMovement)
+class InventoryMovementAdmin(admin.ModelAdmin):
+    """Materialized inventory movement report (one costed movement per row), rebuilt
+    by the `compute_cogs` command alongside the profit report. Read-only. Covers
+    «Оприходование» (valued by the 1С feed) and the write-offs «Списание» / «Списание
+    на расходы» (valued at FIFO cost). The changelist is the quick drill-down; «Сформировать
+    отчёт» opens the per-product summary with an Excel export (summary + per-document).
+    Rows with «без себест.» > 0 are write-offs that ran out of FIFO lots (stock predating
+    the opening balance)."""
+
+    change_list_template = "admin/reports/inventorymovement/change_list.html"
+    date_hierarchy = "date"
+    list_display = ("date", "movement_type", "number", "code", "product",
+                    "warehouse", "organization", "quantity", "value", "shortfall_qty")
+    list_filter = ("movement_type", "organization", "warehouse", "date")
+    search_fields = ("number", "code", "product")
+    ordering = ("-date", "number")
+    readonly_fields = ("movement_type", "number", "date", "code", "product", "warehouse",
+                       "organization", "quantity", "value", "shortfall_qty", "computed_at")
+    show_full_result_count = False
+
+    def get_urls(self):
+        custom = [
+            path(
+                "report/",
+                self.admin_site.admin_view(self.report_view),
+                name="reports_inventory_report",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def report_view(self, request):
+        """Inventory movement report per product (code), on-screen or .xlsx. Optional
+        date-range / year / organization / warehouse / product filters; the .xlsx adds a
+        per-document drill-down sheet."""
+        xlsx_ct = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+        product = (request.GET.get("product") or "").strip()
+        all_products = bool(request.GET.get("all_products"))
+        year_raw = (request.GET.get("year") or "").strip()
+        filters = {
+            "date_from": parse_report_date(request.GET.get("date_from")),
+            "date_to": parse_report_date(request.GET.get("date_to")),
+            "year": int(year_raw) if year_raw.isdigit() else "",
+            "organization": (request.GET.get("organization") or "").strip(),
+            "warehouse": (request.GET.get("warehouse") or "").strip(),
+            "product": product,
+        }
+        # Run once the user gives any criterion (a product, year, period, organization,
+        # warehouse) or asks for all products; a bare page shows only the form.
+        has_filter = any((
+            filters["date_from"], filters["date_to"], filters["year"],
+            filters["organization"], filters["warehouse"], product,
+        ))
+        should_run = all_products or has_filter
+
+        if request.GET.get("format") == "xlsx":
+            if not should_run:
+                return redirect("admin:reports_inventory_report")
+            data = build_inventory_xlsx(filters)
+            parts = []
+            if product:
+                parts.append("product")
+            if filters["date_from"]:
+                parts.append(f"from-{filters['date_from']}")
+            if filters["date_to"]:
+                parts.append(f"to-{filters['date_to']}")
+            fname = "inventory_" + ("_".join(parts) or "all") + ".xlsx"
+            response = HttpResponse(data, content_type=xlsx_ct)
+            response["Content-Disposition"] = f'attachment; filename="{fname}"'
+            return response
+
+        rows, totals, meta = [], None, None
+        if should_run:
+            rows, totals, meta = build_inventory_rows(filters)
+
+        context = {
+            **self.admin_site.each_context(request),
+            "title": "Отчёт по движению запасов (FIFO)",
+            "opts": self.model._meta,
+            "ran": should_run,
+            "all_products": all_products,
+            "filter_options": inventory_filter_options(),
+            "years": inventory_summary_years(),
+            "filters": {
+                "date_from": request.GET.get("date_from") or "",
+                "date_to": request.GET.get("date_to") or "",
+                "year": filters["year"],
+                "organization": filters["organization"],
+                "warehouse": filters["warehouse"],
+                "product": product,
+            },
+            "rows": rows,
+            "totals": totals,
+            "meta": meta,
+        }
+        return render(request, "admin/reports/inventorymovement/report.html", context)
+
+    def changelist_view(self, request, extra_context=None):
+        response = super().changelist_view(request, extra_context)
+        try:
+            qs = response.context_data["cl"].queryset
+        except (AttributeError, KeyError):
+            return response  # e.g. a redirect from an invalid filter
+        response.context_data["inventory_totals"] = _inventory_totals(qs)
         return response
 
     def has_add_permission(self, request):
