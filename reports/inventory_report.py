@@ -237,22 +237,31 @@ def _header_cell(ws, row, col, value, *, center=False):
     return cell
 
 
+# Код and Номенклатура are separate columns so the code can be sorted / filtered /
+# VLOOKUP-ed on its own; the movement columns follow.
+_LABEL_COLS = 2
+
+
 def _write_summary_sheet(ws, rows, totals, filters):
     ws.sheet_view.showGridLines = False
-    ncols = 1 + len(_SUMMARY_COLUMNS)
+    ncols = _LABEL_COLS + len(_SUMMARY_COLUMNS)
+    first_num = _LABEL_COLS + 1
     ws.cell(row=1, column=1, value="Движение запасов (FIFO) — по товарам").font = Font(bold=True, size=14)
     ws.cell(row=2, column=1, value=_filter_caption(filters)).font = Font(italic=True, color="666666")
 
-    _header_cell(ws, 3, 1, "Товар (код)")
-    for i, (title, _key, _fmt, _w) in enumerate(_SUMMARY_COLUMNS, start=2):
+    _header_cell(ws, 3, 1, "Код")
+    _header_cell(ws, 3, 2, "Номенклатура")
+    for i, (title, _key, _fmt, _w) in enumerate(_SUMMARY_COLUMNS, start=first_num):
         _header_cell(ws, 3, i, title, center=True)
     ws.row_dimensions[3].height = 28
 
     r = 4
     for row in rows:
-        lbl = ws.cell(row=r, column=1, value=row["label"])
-        lbl.border = _THIN_BORDER
-        for i, (_title, key, fmt, _w) in enumerate(_SUMMARY_COLUMNS, start=2):
+        code_cell = ws.cell(row=r, column=1, value=row["code"])
+        code_cell.border = _THIN_BORDER
+        name_cell = ws.cell(row=r, column=2, value=row["product"])
+        name_cell.border = _THIN_BORDER
+        for i, (_title, key, fmt, _w) in enumerate(_SUMMARY_COLUMNS, start=first_num):
             cell = ws.cell(row=r, column=i, value=float(row[key]))
             cell.border = _THIN_BORDER
             cell.alignment = Alignment(horizontal="right")
@@ -263,7 +272,10 @@ def _write_summary_sheet(ws, rows, totals, filters):
     tl.font = Font(bold=True)
     tl.fill = _TOTAL_FILL
     tl.border = _TOTAL_BORDER
-    for i, (_title, key, fmt, _w) in enumerate(_SUMMARY_COLUMNS, start=2):
+    blank = ws.cell(row=r, column=2, value="")  # keep the total row styled across both labels
+    blank.fill = _TOTAL_FILL
+    blank.border = _TOTAL_BORDER
+    for i, (_title, key, fmt, _w) in enumerate(_SUMMARY_COLUMNS, start=first_num):
         cell = ws.cell(row=r, column=i, value=float(totals[key]))
         cell.border = _TOTAL_BORDER
         cell.fill = _TOTAL_FILL
@@ -271,10 +283,11 @@ def _write_summary_sheet(ws, rows, totals, filters):
         cell.alignment = Alignment(horizontal="right")
         cell.number_format = fmt
 
-    ws.column_dimensions["A"].width = 56
-    for i, (_title, _key, _fmt, width) in enumerate(_SUMMARY_COLUMNS, start=2):
+    ws.column_dimensions["A"].width = 16
+    ws.column_dimensions["B"].width = 46
+    for i, (_title, _key, _fmt, width) in enumerate(_SUMMARY_COLUMNS, start=first_num):
         ws.column_dimensions[get_column_letter(i)].width = width
-    ws.freeze_panes = "B4"
+    ws.freeze_panes = f"{get_column_letter(first_num)}4"
     if r > 4:
         ws.auto_filter.ref = f"A3:{get_column_letter(ncols)}{r - 1}"
 

@@ -29,7 +29,9 @@ Four areas:
 """
 from datetime import date
 from decimal import Decimal
-from io import StringIO
+from io import BytesIO, StringIO
+
+import openpyxl
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
@@ -573,3 +575,12 @@ class InventoryReportAdminViewTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn("spreadsheetml", resp["Content-Type"])
         self.assertTrue(resp["Content-Disposition"].endswith('.xlsx"'))
+
+        # The summary sheet carries the product code in its own column (A), separate
+        # from the product name (B).
+        wb = openpyxl.load_workbook(BytesIO(resp.content))
+        ws = wb["Сводка"]
+        self.assertEqual(ws["A3"].value, "Код")
+        self.assertEqual(ws["B3"].value, "Номенклатура")
+        self.assertEqual(ws["A4"].value, CODE)
+        self.assertEqual(ws["B4"].value, f"Товар {CODE}")
