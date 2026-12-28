@@ -1,11 +1,13 @@
 import re
 
-from django.contrib import admin
+from django import forms
+from django.contrib import admin, messages
 from django.db.models import Count, Sum
 from django.http import HttpResponse
-from django.shortcuts import redirect, render
-from django.urls import path
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import path, reverse
 from django.utils import timezone
+from django.utils.html import format_html
 
 from .cashflow_report import (
     build_cashflow_documents_xlsx,
@@ -29,6 +31,15 @@ from .inventory_report import summary_years as inventory_summary_years
 from .addexpense_cogs_report import build_rows as build_addexpense_cogs_rows
 from .addexpense_cogs_report import build_xlsx as build_addexpense_cogs_xlsx
 from .addexpense_cogs_report import summary_years as addexpense_cogs_years
+from .ozon_report import (
+    build_ozon_xlsx,
+    compute_report as compute_ozon_report,
+    parse_ozon_ad_workbook,
+    parse_ozon_workbook,
+    store_ad_spend,
+    store_report as store_ozon_report,
+)
+from .ozon_report import build_rows as build_ozon_rows
 from .models import (
     AddExpense,
     AddExpenseLine,
@@ -42,6 +53,10 @@ from .models import (
     KittingLine,
     OpeningBalance,
     OpeningBalanceLine,
+    OzonAccrual,
+    OzonAdSpend,
+    OzonReport,
+    OzonSaleProfit,
     ProfitEntry,
     Receipt,
     ReceiptCorrection,
@@ -1028,4 +1043,212 @@ class ExtraCostInCogsAdmin(admin.ModelAdmin):
         return False
 
     def has_delete_permission(self, request, obj=None):
+        return False
+
+
+# --- Ozon sales profit report ------------------------------------------------
+
+class OzonUploadForm(forms.Form):
+    accruals_file = forms.FileField(
+        label="Отчёт по начислениям (.xlsx)",
+        required=False,
+        help_text="«Отчёт по начислениям» Ozon. Обязателен для нового периода; повторная "
+                  "загрузка заменяет период (рекламу за этот период нужно загрузить снова).",
+    )
+    ad_file = forms.FileField(
+        label="Аналитика продвижения (.xlsx)",
+        required=False,
+        help_text="Необязательно. Распределяет рекламу («Оплата за клик») по товарам по SKU; "
+                  "сопоставляется с отчётом по начислениям за тот же период.",
+    )
+
+    def clean(self):
+        cleaned = super().clean()
+        if not cleaned.get("accruals_file") and not cleaned.get("ad_file"):
+            raise forms.ValidationError("Загрузите хотя бы один файл.")
+        return cleaned
+
+
+@admin.register(OzonReport)
+class OzonReportAdmin(admin.ModelAdmin):
+    """Detailed Ozon-sales profit, from the uploaded Ozon «Отчёт по начислениям» (plus an
+    optional «Аналитика продвижения» for per-SKU advertising). A standalone marketplace
+    report that does not change the 1С-based reports; it reuses the FIFO engine read-only
+    to value COGS. «Загрузить отчёт Ozon» parses and stores a period's files and computes
+    the per-product profit; «Отчёт о прибыли» shows it (revenue − Ozon fees − реклама −
+    FIFO себестоимость) with an Excel export. Re-uploading a period replaces it.
+    Account-level charges (без артикула) are excluded from the P&L; advertising is
+    attributed to products by SKU, and unmatched advertising / other account fees are
+    shown separately."""
+
+    change_list_template = "admin/reports/ozonreport/change_list.html"
+    list_display = ("period_from", "period_to", "row_count", "uploaded_at", "profit_link")
+    ordering = ("-period_to", "-period_from")
+    readonly_fields = ("period_from", "period_to", "filename", "row_count", "uploaded_at")
+    show_full_result_count = False
+
+    def profit_link(self, obj):
+        url = reverse("admin:reports_ozon_report", args=[obj.pk])
+        return format_html('<a href="{}">Отчёт о прибыли</a>', url)
+
+    profit_link.short_description = "Отчёт"
+
+    def has_add_permission(self, request):
+        return False  # added via the upload view, not the standard add form
+
+    def get_urls(self):
+        custom = [
+            path(
+                "upload/",
+                self.admin_site.admin_view(self.upload_view),
+                name="reports_ozon_upload",
+            ),
+            path(
+                "<int:report_id>/report/",
+                self.admin_site.admin_view(self.report_view),
+                name="reports_ozon_report",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def upload_view(self, request):
+        """Upload the Ozon accruals and/or advertising .xlsx: parse → store → compute."""
+        if request.method == "POST":
+            form = OzonUploadForm(request.POST, request.FILES)
+            if form.is_valid():
+                try:
+                    report, msg = self._handle_upload(form.cleaned_data)
+                except Exception as exc:  # user-facing parse/compute failure
+                    self.message_user(
+                        request, f"Не удалось обработать файл: {exc}", level=messages.ERROR,
+                    )
+                else:
+                    self.message_user(request, msg, level=messages.SUCCESS)
+                    return redirect("admin:reports_ozon_report", report_id=report.pk)
+        else:
+            form = OzonUploadForm()
+        context = {
+            **self.admin_site.each_context(request),
+            "title": "Загрузить отчёт Ozon",
+            "opts": self.model._meta,
+            "form": form,
+        }
+        return render(request, "admin/reports/ozonreport/upload.html", context)
+
+    def _handle_upload(self, cleaned):
+        """Store whichever files were given (accruals creates/replaces the period;
+        advertising attaches to the period's report, matched by period), then recompute.
+        Returns ``(report, success_message)``."""
+        accruals = cleaned.get("accruals_file")
+        ad = cleaned.get("ad_file")
+        report = None
+        parts = []
+        if accruals:
+            period, rows = parse_ozon_workbook(accruals)
+            report = store_ozon_report(period, accruals.name, rows)
+            parts.append(
+                f"начисления — {report.row_count} строк за "
+                f"{report.period_from}–{report.period_to}"
+            )
+        if ad:
+            ad_period, spend_by_sku, product_by_sku = parse_ozon_ad_workbook(ad)
+            if report is None:
+                report = OzonReport.objects.filter(
+                    period_from=ad_period[0], period_to=ad_period[1],
+                ).first()
+                if report is None:
+                    raise ValueError(
+                        f"Нет отчёта по начислениям за период {ad_period[0]}–{ad_period[1]}. "
+                        "Сначала загрузите «Отчёт по начислениям» за этот период."
+                    )
+            elif (report.period_from, report.period_to) != ad_period:
+                raise ValueError(
+                    "Период «Аналитики продвижения» не совпадает с периодом отчёта "
+                    "по начислениям."
+                )
+            n_ad = store_ad_spend(report, spend_by_sku, product_by_sku)
+            parts.append(f"реклама — {n_ad} SKU")
+        n = compute_ozon_report(report)
+        return report, f"Загружено ({'; '.join(parts)}); рассчитано {n} товаров."
+
+    def report_view(self, request, report_id):
+        """Per-product Ozon profit for one uploaded report, on-screen or .xlsx."""
+        report = get_object_or_404(OzonReport, pk=report_id)
+        if request.GET.get("format") == "xlsx":
+            data = build_ozon_xlsx(report)
+            fname = f"ozon_profit_{report.period_from}_{report.period_to}.xlsx"
+            response = HttpResponse(
+                data,
+                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+            response["Content-Disposition"] = f'attachment; filename="{fname}"'
+            return response
+
+        rows, totals, footnote = build_ozon_rows(report)
+        context = {
+            **self.admin_site.each_context(request),
+            "title": f"Прибыль Ozon: {report.period_from} — {report.period_to}",
+            "opts": self.model._meta,
+            "report": report,
+            "rows": rows,
+            "totals": totals,
+            "footnote": footnote,
+        }
+        return render(request, "admin/reports/ozonreport/report.html", context)
+
+
+@admin.register(OzonSaleProfit)
+class OzonSaleProfitAdmin(admin.ModelAdmin):
+    """Read-only drill-down into the materialized per-product Ozon profit."""
+
+    list_display = (
+        "report", "code", "product", "units", "revenue", "ozon_net", "cogs",
+        "shortfall_qty", "profit",
+    )
+    list_filter = ("report",)
+    search_fields = ("code", "product")
+    ordering = ("-profit",)
+    show_full_result_count = False
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OzonAccrual)
+class OzonAccrualAdmin(admin.ModelAdmin):
+    """Read-only drill-down into the raw uploaded Ozon accrual rows."""
+
+    list_display = (
+        "report", "date", "service_group", "charge_type", "code", "product",
+        "quantity", "amount",
+    )
+    list_filter = ("report", "service_group")
+    search_fields = ("code", "product", "charge_type", "accrual_id")
+    ordering = ("-id",)
+    show_full_result_count = False
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OzonAdSpend)
+class OzonAdSpendAdmin(admin.ModelAdmin):
+    """Read-only drill-down into the per-SKU advertising spend from «Аналитика продвижения»."""
+
+    list_display = ("report", "sku", "product", "spend")
+    list_filter = ("report",)
+    search_fields = ("sku", "product")
+    ordering = ("-spend",)
+    show_full_result_count = False
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
         return False

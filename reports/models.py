@@ -1188,3 +1188,137 @@ class ExtraCostInCogs(models.Model):
 
     def __str__(self):
         return f"{self.year}-{self.month:02d}: {self.extra_cogs} из {self.cogs}"
+
+
+class OzonReport(models.Model):
+    """One uploaded Ozon «Отчёт по начислениям» (accruals ledger) file, covering a
+    period. The raw rows hang off :class:`OzonAccrual`; the per-product profit is
+    materialized into :class:`OzonSaleProfit`. Re-uploading the same period replaces
+    it (``unique_together`` + delete-and-recreate), so there is one report per period.
+    This is a standalone marketplace-economics report — it does not feed or change the
+    1С-based reports; it only reuses the FIFO engine read-only to value COGS."""
+
+    period_from = models.DateField("период с")
+    period_to = models.DateField("период по")
+    filename = models.CharField("файл", max_length=255, blank=True, default="")
+    row_count = models.PositiveIntegerField("строк в файле", default=0)
+    uploaded_at = models.DateTimeField("загружено", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "отчёт Ozon (начисления)"
+        verbose_name_plural = "Отчёты Ozon (начисления)"
+        ordering = ["-period_to", "-period_from"]
+        constraints = [
+            models.UniqueConstraint(fields=["period_from", "period_to"], name="uniq_ozon_period"),
+        ]
+
+    def __str__(self):
+        return f"Ozon {self.period_from}–{self.period_to}"
+
+
+class OzonAccrual(models.Model):
+    """One row of an Ozon accruals file: a signed ``amount`` («Сумма итого, руб.») of a
+    ``charge_type`` («Тип начисления»), usually tied to a product by ``code``
+    («Артикул» = наш код номенклатуры). Rows with no ``code`` are account-level charges
+    (advertising, subscriptions, badges) that cannot be attributed to a product."""
+
+    report = models.ForeignKey(
+        OzonReport, on_delete=models.CASCADE, related_name="accruals", verbose_name="отчёт",
+    )
+    accrual_id = models.CharField("id начисления", max_length=64, blank=True, default="")
+    date = models.DateField("дата начисления", null=True, blank=True)
+    service_group = models.CharField("группа услуг", max_length=128, blank=True, default="")
+    charge_type = models.CharField(
+        "тип начисления", max_length=255, blank=True, default="", db_index=True,
+    )
+    code = models.CharField(
+        "код номенклатуры (артикул)", max_length=64, blank=True, default="", db_index=True,
+    )
+    sku = models.CharField("sku", max_length=64, blank=True, default="")
+    product = models.CharField("название товара", max_length=255, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    amount = models.DecimalField("сумма итого, руб.", max_digits=15, decimal_places=2, default=0)
+    scheme = models.CharField("схема работы", max_length=16, blank=True, default="")
+
+    class Meta:
+        verbose_name = "начисление Ozon"
+        verbose_name_plural = "Начисления Ozon (строки)"
+        indexes = [models.Index(fields=["report", "code"])]
+
+    def __str__(self):
+        return f"{self.charge_type} {self.code}: {self.amount}"
+
+
+class OzonSaleProfit(models.Model):
+    """Materialized detailed Ozon profit per product for one :class:`OzonReport`:
+    ``ozon_net`` (revenue minus every Ozon fee) minus our FIFO ``cogs`` = ``profit``.
+    ``revenue`` and the fee buckets (``commission`` / ``logistics`` / ``acquiring`` /
+    ``promotion`` / ``advertising`` / ``other``) break ``ozon_net`` down for display and
+    always sum back to it. All but ``advertising`` come from the accruals file (``other``
+    is the residual of those); ``advertising`` is the per-SKU «Оплата за клик» spend from
+    the separately-uploaded «Аналитика продвижения» (:class:`OzonAdSpend`), attributed to
+    this product by SKU (0 until that file is uploaded). ``cogs`` is the FIFO landed cost
+    of ``units`` drawn from the product's lots; ``shortfall_qty`` is the quantity that had
+    no lot (cost missing, surfaced not invented). Rebuilt whenever the report is
+    (re)computed."""
+
+    report = models.ForeignKey(
+        OzonReport, on_delete=models.CASCADE, related_name="profits", verbose_name="отчёт",
+    )
+    code = models.CharField("код номенклатуры", max_length=64, db_index=True)
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    units = models.DecimalField("продано, ед.", max_digits=15, decimal_places=3, default=0)
+    revenue = models.DecimalField("выручка (реализация)", max_digits=15, decimal_places=2, default=0)
+    commission = models.DecimalField("комиссия", max_digits=15, decimal_places=2, default=0)
+    logistics = models.DecimalField("логистика", max_digits=15, decimal_places=2, default=0)
+    acquiring = models.DecimalField("эквайринг", max_digits=15, decimal_places=2, default=0)
+    promotion = models.DecimalField("продвижение", max_digits=15, decimal_places=2, default=0)
+    advertising = models.DecimalField(
+        "реклама (Оплата за клик)", max_digits=15, decimal_places=2, default=0,
+    )
+    other = models.DecimalField("прочие начисления", max_digits=15, decimal_places=2, default=0)
+    ozon_net = models.DecimalField("итого начислено Ozon", max_digits=15, decimal_places=2, default=0)
+    cogs = models.DecimalField("себестоимость (FIFO)", max_digits=15, decimal_places=2, default=0)
+    shortfall_qty = models.DecimalField(
+        "без себестоимости, ед.", max_digits=15, decimal_places=3, default=0,
+    )
+    profit = models.DecimalField("прибыль", max_digits=15, decimal_places=2, default=0)
+    computed_at = models.DateTimeField("рассчитано")
+
+    class Meta:
+        verbose_name = "прибыль Ozon по товару"
+        verbose_name_plural = "Прибыль Ozon по товарам"
+        ordering = ["-profit"]
+        constraints = [
+            models.UniqueConstraint(fields=["report", "code"], name="uniq_ozon_profit_report_code"),
+        ]
+
+    def __str__(self):
+        return f"{self.code}: {self.profit}"
+
+
+class OzonAdSpend(models.Model):
+    """Per-SKU advertising spend («Оплата за клик», column «Расход, ₽») from an Ozon
+    «Аналитика продвижения» file, uploaded for the same period as an :class:`OzonReport`
+    and matched to it by period. ``spend`` is stored positive; it is attributed to a
+    product (and applied as a negative cost) during ``compute_report`` by joining ``sku``
+    to the accruals' SKU→code map. SKUs with no match in the accruals file stay
+    unattributed and are reported as a footnote, not in any product's profit."""
+
+    report = models.ForeignKey(
+        OzonReport, on_delete=models.CASCADE, related_name="ad_spend", verbose_name="отчёт",
+    )
+    sku = models.CharField("sku", max_length=64, db_index=True)
+    product = models.CharField("название товара", max_length=255, blank=True, default="")
+    spend = models.DecimalField("расход на рекламу, ₽", max_digits=15, decimal_places=2, default=0)
+
+    class Meta:
+        verbose_name = "расход на рекламу Ozon (по SKU)"
+        verbose_name_plural = "Реклама Ozon (расход по SKU)"
+        ordering = ["-spend"]
+        constraints = [
+            models.UniqueConstraint(fields=["report", "sku"], name="uniq_ozon_adspend_report_sku"),
+        ]
+
+    def __str__(self):
+        return f"{self.sku}: {self.spend}"

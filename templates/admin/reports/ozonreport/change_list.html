@@ -1,0 +1,8 @@
+{% extends "admin/change_list.html" %}
+
+{% block object-tools-items %}
+  <li>
+    <a href="{% url 'admin:reports_ozon_upload' %}" class="addlink">Загрузить отчёт Ozon</a>
+  </li>
+  {{ block.super }}
+{% endblock %}

@@ -1,0 +1,33 @@
+{% extends "admin/base_site.html" %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">Главная</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:reports_ozonreport_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; Загрузить
+</div>
+{% endblock %}
+
+{% block content %}
+<p style="font-size:1.03em; color:#444; max-width:66em;">
+  Загрузите файлы Ozon за период (.xlsx): «Отчёт по начислениям» (выручка и комиссии
+  маркетплейса) и, по желанию, «Аналитику продвижения» (расход на рекламу по SKU). Файлы
+  разбираются, данные сохраняются, а прибыль по товарам рассчитывается автоматически.
+  Рекламный отчёт сопоставляется с отчётом по начислениям того же периода по SKU; его можно
+  загрузить позже отдельно. Повторная загрузка того же периода заменяет предыдущие данные.
+  Строки без артикула, не распределённые по товарам, в прибыль не включаются.
+</p>
+
+<form method="post" enctype="multipart/form-data">
+  {% csrf_token %}
+  {{ form.non_field_errors }}
+  <fieldset class="module aligned" style="padding:14px 16px;">
+    {{ form.as_p }}
+  </fieldset>
+  <div class="submit-row">
+    <input type="submit" value="Загрузить и рассчитать" class="default">
+    <a href="{% url 'admin:reports_ozonreport_changelist' %}" class="button cancel-link">Отмена</a>
+  </div>
+</form>
+{% endblock %}

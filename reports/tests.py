@@ -1,6 +1,6 @@
 """Tests for the FIFO profit/stock assembly.
 
-Five areas:
+Six areas:
 
 * **Orphaned sales corrections** — a «Корректировка реализации» of a sale absent from
   our mirror (an un-posted «не проведён» «Расходная накладная») was silently dropped,
@@ -31,6 +31,13 @@ Five areas:
   (the receipt's own expense lines + «Дополнительные расходы» documents) is threaded
   through the FIFO replay (and kitting) so each sale exposes it, then aggregated by month
   of sale into :class:`reports.models.ExtraCostInCogs` by ``compute_cogs``.
+
+* **Ozon sales profit** — the uploaded Ozon «Отчёт по начислениям» is parsed and stored
+  (:func:`reports.ozon_report.parse_ozon_workbook` / ``store_report``), then per product
+  ``ozon_net`` (Σ all accruals — revenue minus Ozon fees) minus our FIFO ``cogs`` =
+  ``profit`` is materialized into :class:`reports.models.OzonSaleProfit`
+  (``compute_report``). Account-level rows (без артикула) are excluded from the P&L; a
+  product with no lots surfaces ``shortfall_qty``; re-uploading a period replaces it.
 """
 from datetime import date
 from decimal import Decimal
@@ -62,6 +69,10 @@ from reports.models import (
     InventoryMovement,
     OpeningBalance,
     OpeningBalanceLine,
+    OzonAccrual,
+    OzonAdSpend,
+    OzonReport,
+    OzonSaleProfit,
     Receipt,
     ReceiptCorrection,
     ReceiptCorrectionLine,
@@ -76,6 +87,17 @@ from reports.models import (
     TransferLine,
 )
 from reports.product_ledger import build_product_ledger
+from reports.ozon_report import (
+    account_level_breakdown,
+    account_level_fees_total,
+    ad_spend_by_code,
+    compute_report as compute_ozon_report,
+    parse_ozon_ad_workbook,
+    parse_ozon_workbook,
+    store_ad_spend,
+    store_report as store_ozon_report,
+)
+from django.core.files.uploadedfile import SimpleUploadedFile
 
 CODE = "УТ000014998"
 
@@ -718,3 +740,321 @@ class AddExpenseInCogsAdminViewTests(TestCase):
         self.assertEqual(ws["A3"].value, "Год")
         self.assertEqual(ws["C3"].value, "Доп. расходы в себест.")
         self.assertEqual(ws["A4"].value, 2024)
+
+
+# --- Ozon sales profit report -----------------------------------------------
+
+OZON_HEADER = [
+    "ID начисления", "Дата начисления", "Группа услуг", "Тип начисления",
+    "Артикул", "SKU", "Название товара", "Количество", "Сумма итого, руб.", "Схема работы",
+]
+CODE2 = "УТ000099999"  # a code that has no receipt lots
+
+
+def _ozon_row(charge_type, code="", qty="0", amount="0", product="", group="Продажи",
+              d=date(2026, 12, 2), sku="", accrual_id="1", scheme="FBS"):
+    return [accrual_id, d, group, charge_type, code, sku, product,
+            float(Decimal(qty)), float(Decimal(amount)), scheme]
+
+
+def _ozon_xlsx_bytes(rows, title="Период: 01.12.2026-27.12.2026"):
+    """A minimal Ozon accruals workbook: title row 1, header row 2, then data rows."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Начисления"
+    ws.append([title])
+    ws.append(OZON_HEADER)
+    for r in rows:
+        ws.append(r)
+    stream = BytesIO()
+    wb.save(stream)
+    return stream.getvalue()
+
+
+# One product sold on Ozon (CODE — has a receipt lot), one product with no lots (CODE2),
+# per-product fees, and an account-level ad charge with no Артикул.
+def _sample_ozon_rows():
+    # CODE carries SKU 111, CODE2 carries SKU 222 (the accruals' SKU→code map).
+    return [
+        _ozon_row("Сумма реализации", CODE, qty="10", amount="5000", product="Масло", sku="111"),
+        _ozon_row("Вознаграждение за продажу", CODE, amount="-500", sku="111"),
+        _ozon_row("Логистика", CODE, amount="-200", sku="111"),
+        _ozon_row("Эквайринг", CODE, amount="-50", sku="111"),
+        _ozon_row("Сумма реализации", CODE2, qty="3", amount="300", product="Фильтр", sku="222"),
+        _ozon_row("Оплата за клик", "", amount="-1000", group="Реклама"),  # account-level
+    ]
+
+
+# Ad report («Аналитика продвижения»): SKU + «Расход, ₽», summed per SKU.
+AD_HEADER = ["SKU", "Название товара", "Инструмент", "Расход, ₽", "Клики"]
+
+
+def _ozon_ad_xlsx_bytes(spend_rows, title="Период: 01.12.2026 - 27.12.2026"):
+    """spend_rows: list of (sku, product, spend). Title + header on a 'Statistics' sheet."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Statistics"
+    ws.append([title])
+    ws.append(AD_HEADER)
+    for sku, product, spend in spend_rows:
+        ws.append([sku, product, "Оплата за клик", float(Decimal(spend)), 0])
+    stream = BytesIO()
+    wb.save(stream)
+    return stream.getvalue()
+
+
+class OzonParseTests(TestCase):
+    """The workbook parser: header (name-based), period, rows."""
+
+    def test_parse_period_and_rows(self):
+        data = _ozon_xlsx_bytes(_sample_ozon_rows())
+        (pf, pt), rows = parse_ozon_workbook(BytesIO(data))
+        self.assertEqual(pf, date(2026, 12, 1))
+        self.assertEqual(pt, date(2026, 12, 27))
+        self.assertEqual(len(rows), 6)
+        sale = next(r for r in rows if r["charge_type"] == "Сумма реализации" and r["code"] == CODE)
+        self.assertEqual(sale["quantity"], Decimal("10.000"))
+        self.assertEqual(sale["amount"], Decimal("5000.00"))
+        self.assertEqual(sale["product"], "Масло")
+
+    def test_column_order_independent(self):
+        # Reversed header order: the parser maps by name, not position.
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Период: 01.12.2026-27.12.2026"])
+        ws.append(list(reversed(OZON_HEADER)))
+        ws.append(list(reversed(_ozon_row("Сумма реализации", CODE, qty="4", amount="99"))))
+        stream = BytesIO()
+        wb.save(stream)
+        _period, rows = parse_ozon_workbook(BytesIO(stream.getvalue()))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["code"], CODE)
+        self.assertEqual(rows[0]["amount"], Decimal("99.00"))
+        self.assertEqual(rows[0]["quantity"], Decimal("4.000"))
+
+    def test_missing_columns_raise(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Период: 01.12.2026-27.12.2026"])
+        ws.append(["Что-то", "Другое"])  # no Артикул / Сумма итого
+        ws.append(["a", "b"])
+        stream = BytesIO()
+        wb.save(stream)
+        with self.assertRaises(ValueError):
+            parse_ozon_workbook(BytesIO(stream.getvalue()))
+
+
+class OzonComputeTests(TestCase):
+    """Aggregation + FIFO COGS → materialized OzonSaleProfit."""
+
+    def setUp(self):
+        # CODE lot: 100 units, landed 1000 → unit cost 10.00.
+        _receipt("00НФ-000900", date(2024, 8, 1), qty="100", line_sum="1000")
+        (self.period, self.rows) = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(_sample_ozon_rows())))
+        self.report = store_ozon_report(self.period, "accruals.xlsx", self.rows)
+        compute_ozon_report(self.report)
+
+    def test_account_level_rows_stored_but_excluded(self):
+        # The no-article ad row is stored raw…
+        self.assertEqual(OzonAccrual.objects.filter(report=self.report, code="").count(), 1)
+        self.assertEqual(account_level_fees_total(self.report), Decimal("-1000.00"))
+        # …but gets no per-product profit row.
+        self.assertFalse(OzonSaleProfit.objects.filter(report=self.report, code="").exists())
+
+    def test_product_with_lots(self):
+        p = OzonSaleProfit.objects.get(report=self.report, code=CODE)
+        self.assertEqual(p.units, Decimal("10.000"))
+        self.assertEqual(p.revenue, Decimal("5000.00"))
+        self.assertEqual(p.commission, Decimal("-500.00"))
+        self.assertEqual(p.logistics, Decimal("-200.00"))
+        self.assertEqual(p.acquiring, Decimal("-50.00"))
+        self.assertEqual(p.promotion, Decimal("0.00"))
+        self.assertEqual(p.advertising, Decimal("0.00"))  # no ad report uploaded here
+        # ozon_net = Σ accruals for the code (no advertising yet).
+        self.assertEqual(p.ozon_net, Decimal("4250.00"))
+        # other is the residual → all buckets sum back to the net exactly.
+        self.assertEqual(
+            p.revenue + p.commission + p.logistics + p.acquiring + p.promotion
+            + p.advertising + p.other,
+            p.ozon_net,
+        )
+        # FIFO COGS: 10 units × 10.00 landed = 100.00; profit = net − cogs.
+        self.assertEqual(p.cogs, Decimal("100.00"))
+        self.assertEqual(p.shortfall_qty, Decimal("0.000"))
+        self.assertEqual(p.profit, Decimal("4150.00"))
+
+    def test_product_without_lots_has_shortfall(self):
+        p = OzonSaleProfit.objects.get(report=self.report, code=CODE2)
+        self.assertEqual(p.units, Decimal("3.000"))
+        self.assertEqual(p.cogs, Decimal("0.00"))
+        self.assertEqual(p.shortfall_qty, Decimal("3.000"))  # no lot → cost missing, surfaced
+        self.assertEqual(p.ozon_net, Decimal("300.00"))
+        self.assertEqual(p.profit, Decimal("300.00"))
+
+    def test_reupload_replaces_period(self):
+        # Re-storing the same period keeps a single report (delete-and-recreate).
+        report2 = store_ozon_report(self.period, "accruals-v2.xlsx", self.rows)
+        compute_ozon_report(report2)
+        self.assertEqual(OzonReport.objects.filter(period_from=self.period[0],
+                                                   period_to=self.period[1]).count(), 1)
+        self.assertEqual(OzonReport.objects.get().filename, "accruals-v2.xlsx")
+
+
+class OzonProfitAdminViewTests(TestCase):
+    """Upload view stores + computes; report view renders + exports .xlsx."""
+
+    def setUp(self):
+        user = get_user_model().objects.create_superuser("ozon_admin", "oz@example.com", "pw")
+        self.client = Client()
+        self.client.force_login(user)
+        _receipt("00НФ-000900", date(2024, 8, 1), qty="100", line_sum="1000")
+
+    def test_upload_creates_report_and_profit(self):
+        data = _ozon_xlsx_bytes(_sample_ozon_rows())
+        upload = SimpleUploadedFile(
+            "accruals.xlsx", data,
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        resp = self.client.post(
+            reverse("admin:reports_ozon_upload"), {"accruals_file": upload},
+        )
+        self.assertEqual(resp.status_code, 302)  # redirect to the report view
+        report = OzonReport.objects.get()
+        self.assertEqual(report.row_count, 6)
+        self.assertResponseRedirectsToReport(resp, report)
+        self.assertEqual(OzonSaleProfit.objects.filter(report=report).count(), 2)  # CODE + CODE2
+        self.assertEqual(OzonSaleProfit.objects.get(code=CODE).profit, Decimal("4150.00"))
+
+    def assertResponseRedirectsToReport(self, resp, report):
+        self.assertEqual(resp.url, reverse("admin:reports_ozon_report", args=[report.pk]))
+
+    def test_report_view_renders_and_xlsx(self):
+        period, rows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(_sample_ozon_rows())))
+        report = store_ozon_report(period, "accruals.xlsx", rows)
+        compute_ozon_report(report)
+        url = reverse("admin:reports_ozon_report", args=[report.pk])
+
+        resp = self.client.get(url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, CODE)
+        self.assertContains(resp, "4 150.00")  # profit, space-grouped
+        self.assertContains(resp, "Аналитику продвижения")  # no-ads footnote prompt
+
+        resp = self.client.get(url, {"format": "xlsx"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("spreadsheetml", resp["Content-Type"])
+        self.assertTrue(resp["Content-Disposition"].endswith('.xlsx"'))
+        wb = openpyxl.load_workbook(BytesIO(resp.content))
+        ws = wb["Прибыль Ozon"]
+        self.assertEqual(ws["A3"].value, "Код")
+        self.assertEqual(ws["I3"].value, "Реклама")  # advertising column present
+
+
+class OzonAdParseTests(TestCase):
+    """Parsing «Аналитика продвижения»: period, per-SKU spend (summed, non read-only)."""
+
+    def test_parse_sums_spend_per_sku(self):
+        data = _ozon_ad_xlsx_bytes([
+            ("111", "Масло", "300"),
+            ("111", "Масло", "50"),     # same SKU, second campaign row → summed
+            ("999", "Прочее", "25"),
+        ])
+        (pf, pt), spend_by_sku, product_by_sku = parse_ozon_ad_workbook(BytesIO(data))
+        self.assertEqual((pf, pt), (date(2026, 12, 1), date(2026, 12, 27)))
+        self.assertEqual(spend_by_sku["111"], Decimal("350.00"))
+        self.assertEqual(spend_by_sku["999"], Decimal("25.00"))
+        self.assertEqual(product_by_sku["111"], "Масло")
+
+    def test_missing_table_raises(self):
+        wb = openpyxl.Workbook()
+        wb.active.append(["Период: 01.12.2026 - 27.12.2026"])
+        wb.active.append(["Нет", "нужных", "колонок"])
+        stream = BytesIO()
+        wb.save(stream)
+        with self.assertRaises(ValueError):
+            parse_ozon_ad_workbook(BytesIO(stream.getvalue()))
+
+
+class OzonAdvertisingComputeTests(TestCase):
+    """Advertising folded into the per-product profit, matched by SKU."""
+
+    def setUp(self):
+        _receipt("00НФ-000900", date(2024, 8, 1), qty="100", line_sum="1000")  # CODE unit cost 10
+        period, rows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(_sample_ozon_rows())))
+        self.report = store_ozon_report(period, "accruals.xlsx", rows)
+        # SKU 111 → CODE (matched, 300); SKU 999 → no code (unmatched, 20).
+        _p, spend_by_sku, product_by_sku = parse_ozon_ad_workbook(
+            BytesIO(_ozon_ad_xlsx_bytes([("111", "Масло", "300"), ("999", "X", "20")]))
+        )
+        store_ad_spend(self.report, spend_by_sku, product_by_sku)
+        compute_ozon_report(self.report)
+
+    def test_advertising_reduces_profit_for_matched_code(self):
+        p = OzonSaleProfit.objects.get(report=self.report, code=CODE)
+        self.assertEqual(p.advertising, Decimal("-300.00"))       # spend → negative cost
+        self.assertEqual(p.ozon_net, Decimal("3950.00"))          # 4250 − 300
+        self.assertEqual(p.profit, Decimal("3850.00"))            # 3950 − 100 cogs
+        # Buckets (incl. advertising) still sum to ozon_net.
+        self.assertEqual(
+            p.revenue + p.commission + p.logistics + p.acquiring + p.promotion
+            + p.advertising + p.other,
+            p.ozon_net,
+        )
+
+    def test_unmatched_sku_not_attributed(self):
+        # CODE2 (SKU 222) got no ad spend; SKU 999 matched no code at all.
+        self.assertEqual(OzonSaleProfit.objects.get(code=CODE2).advertising, Decimal("0.00"))
+        by_code, matched, unmatched = ad_spend_by_code(self.report)
+        self.assertEqual(matched, Decimal("300.00"))
+        self.assertEqual(unmatched, Decimal("20.00"))
+        self.assertEqual(by_code, {CODE: Decimal("300.00")})
+
+    def test_reupload_accruals_clears_ad_spend(self):
+        # Re-uploading accruals replaces the period (cascade) → ad spend must be re-uploaded.
+        period, rows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(_sample_ozon_rows())))
+        report2 = store_ozon_report(period, "accruals-v2.xlsx", rows)
+        compute_ozon_report(report2)
+        self.assertFalse(OzonAdSpend.objects.filter(report=report2).exists())
+        self.assertEqual(OzonSaleProfit.objects.get(report=report2, code=CODE).advertising,
+                         Decimal("0.00"))
+
+
+class OzonAdvertisingAdminTests(TestCase):
+    """Uploading both files together, and the advertising footnote split."""
+
+    def setUp(self):
+        user = get_user_model().objects.create_superuser("ozon_ad", "ozad@example.com", "pw")
+        self.client = Client()
+        self.client.force_login(user)
+        _receipt("00НФ-000900", date(2024, 8, 1), qty="100", line_sum="1000")
+
+    def test_upload_both_files_attributes_advertising(self):
+        accruals = SimpleUploadedFile("accruals.xlsx", _ozon_xlsx_bytes(_sample_ozon_rows()))
+        ads = SimpleUploadedFile(
+            "ads.xlsx", _ozon_ad_xlsx_bytes([("111", "Масло", "300"), ("999", "X", "20")]),
+        )
+        resp = self.client.post(
+            reverse("admin:reports_ozon_upload"),
+            {"accruals_file": accruals, "ad_file": ads},
+        )
+        self.assertEqual(resp.status_code, 302)
+        report = OzonReport.objects.get()
+        self.assertEqual(OzonAdSpend.objects.filter(report=report).count(), 2)
+        self.assertEqual(OzonSaleProfit.objects.get(code=CODE).advertising, Decimal("-300.00"))
+
+        # Footnote now splits ad spend (matched/unmatched) from other account fees.
+        resp = self.client.get(reverse("admin:reports_ozon_report", args=[report.pk]))
+        self.assertContains(resp, "распределена по товарам по SKU")
+
+    def test_ad_only_upload_requires_existing_period(self):
+        ads = SimpleUploadedFile("ads.xlsx", _ozon_ad_xlsx_bytes([("111", "Масло", "300")]))
+        resp = self.client.post(reverse("admin:reports_ozon_upload"), {"ad_file": ads})
+        self.assertEqual(resp.status_code, 200)  # re-render with an error, no report created
+        self.assertFalse(OzonReport.objects.exists())
+
+    def test_account_level_breakdown_excludes_click(self):
+        period, rows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(_sample_ozon_rows())))
+        report = store_ozon_report(period, "accruals.xlsx", rows)
+        click, other = account_level_breakdown(report)
+        self.assertEqual(click, Decimal("-1000.00"))  # the «Оплата за клик» account-level row
+        self.assertEqual(other, Decimal("0.00"))       # nothing else account-level in the sample

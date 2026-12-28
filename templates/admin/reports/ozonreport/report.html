@@ -1,0 +1,140 @@
+{% extends "admin/base_site.html" %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+  .oz-report { font-variant-numeric: tabular-nums; }
+  .oz-report th, .oz-report td { padding: 4px 10px; white-space: nowrap; }
+  .oz-report td.num { text-align: right; }
+  .oz-report td.lbl { text-align: left; white-space: normal; }
+  .oz-report td.code { text-align: left; font-family: ui-monospace, monospace; }
+  .oz-report thead th { background: #4472C4; color: #fff; position: sticky; top: 0; }
+  .oz-report tr.total td { font-weight: 700; border-top: 2px solid #808080; background: #D9E1F2; }
+  .oz-report tbody tr:nth-child(even) td { background: rgba(0,0,0,.025); }
+  .oz-neg { color: #b3261e; }
+  .oz-pos { color: #1b7f3b; }
+  .oz-note { margin: .6em 0; color: #555; max-width: 70em; }
+  .oz-scroll { overflow-x: auto; margin-top: .4em; }
+</style>
+{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">Главная</a>
+  &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+  &rsaquo; <a href="{% url 'admin:reports_ozonreport_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; Прибыль {{ report.period_from }} — {{ report.period_to }}
+</div>
+{% endblock %}
+
+{% block content %}
+<p class="oz-note" style="font-size:1.03em;">
+  Прибыль по товарам за период <strong>{{ report.period_from }} — {{ report.period_to }}</strong>:
+  начисления Ozon (выручка за вычетом комиссий, логистики, эквайринга, продвижения и прочих
+  расходов маркетплейса) за вычетом нашей себестоимости проданного (FIFO).
+</p>
+
+<form method="get" style="margin:.6em 0 1em;">
+  <button type="submit" name="format" value="xlsx">Скачать в Excel</button>
+</form>
+
+{% if rows %}
+<div class="module" style="margin:1em 0; padding:10px 14px; line-height:1.9;">
+  <strong>Итого по {{ totals.count }} товарам</strong>
+  &nbsp;·&nbsp; Выручка: <strong>{{ totals.revenue_disp }}</strong>
+  &nbsp;·&nbsp; Начислено Ozon: <strong>{{ totals.ozon_net_disp }}</strong>
+  &nbsp;·&nbsp; Себестоимость: <strong>{{ totals.cogs_disp }}</strong>
+  &nbsp;·&nbsp; Прибыль: <strong class="{% if totals.profit_neg %}oz-neg{% else %}oz-pos{% endif %}">{{ totals.profit_disp }}</strong>
+  &nbsp;·&nbsp; Рентабельность: <strong>{{ totals.margin }}%</strong>
+</div>
+
+{% if footnote.has_ads %}
+<p class="oz-note">
+  Реклама («Оплата за клик») распределена по товарам по SKU: всего
+  <strong>{{ footnote.ad_total_disp }}</strong>, учтено в прибыли
+  <strong>{{ footnote.ad_matched_disp }}</strong>, без сопоставления по SKU
+  <strong class="oz-neg">{{ footnote.ad_unmatched_disp }}</strong> — <em>не учтено</em>.
+</p>
+{% if footnote.account_other %}
+<p class="oz-note">
+  ⚠ Прочие расходы Ozon без артикула (подписки, бейджи, аналитика …):
+  <strong>{{ footnote.account_other_disp }}</strong> — <em>не учтено</em>.
+</p>
+{% endif %}
+{% else %}
+{% if footnote.account_all %}
+<p class="oz-note">
+  ⚠ Расходы Ozon без артикула (включая рекламу «Оплата за клик»):
+  <strong>{{ footnote.account_all_disp }}</strong> — <em>не учтено</em>. Загрузите
+  «Аналитику продвижения», чтобы распределить рекламу по товарам.
+</p>
+{% endif %}
+{% endif %}
+
+<div class="oz-scroll results">
+  <table class="oz-report">
+    <thead>
+      <tr>
+        <th class="lbl">Код</th>
+        <th class="lbl">Номенклатура</th>
+        <th class="num">Кол-во</th>
+        <th class="num">Выручка</th>
+        <th class="num">Комиссия</th>
+        <th class="num">Логистика</th>
+        <th class="num">Эквайринг</th>
+        <th class="num">Продвижение</th>
+        <th class="num">Реклама</th>
+        <th class="num">Прочие</th>
+        <th class="num">Итого Ozon</th>
+        <th class="num">Себестоимость</th>
+        <th class="num">Прибыль</th>
+        <th class="num">Рент., %</th>
+        <th class="num">Без себест.</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="code">{{ row.code }}</td>
+        <td class="lbl">{{ row.product }}</td>
+        <td class="num">{{ row.units_disp }}</td>
+        <td class="num">{{ row.revenue_disp }}</td>
+        <td class="num">{{ row.commission_disp }}</td>
+        <td class="num">{{ row.logistics_disp }}</td>
+        <td class="num">{{ row.acquiring_disp }}</td>
+        <td class="num">{{ row.promotion_disp }}</td>
+        <td class="num">{{ row.advertising_disp }}</td>
+        <td class="num">{{ row.other_disp }}</td>
+        <td class="num">{{ row.ozon_net_disp }}</td>
+        <td class="num">{{ row.cogs_disp }}</td>
+        <td class="num {% if row.profit_neg %}oz-neg{% else %}oz-pos{% endif %}">{{ row.profit_disp }}</td>
+        <td class="num">{{ row.margin }}</td>
+        <td class="num">{% if row.shortfall_qty %}<span class="oz-neg">{{ row.shortfall_disp }}</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total">
+        <td class="lbl" colspan="2">Итого</td>
+        <td class="num">{{ totals.units_disp }}</td>
+        <td class="num">{{ totals.revenue_disp }}</td>
+        <td class="num">{{ totals.commission_disp }}</td>
+        <td class="num">{{ totals.logistics_disp }}</td>
+        <td class="num">{{ totals.acquiring_disp }}</td>
+        <td class="num">{{ totals.promotion_disp }}</td>
+        <td class="num">{{ totals.advertising_disp }}</td>
+        <td class="num">{{ totals.other_disp }}</td>
+        <td class="num">{{ totals.ozon_net_disp }}</td>
+        <td class="num">{{ totals.cogs_disp }}</td>
+        <td class="num {% if totals.profit_neg %}oz-neg{% else %}oz-pos{% endif %}">{{ totals.profit_disp }}</td>
+        <td class="num">{{ totals.margin }}</td>
+        <td class="num">{{ totals.shortfall_disp }}</td>
+      </tr>
+    </tfoot>
+  </table>
+</div>
+{% else %}
+<p class="oz-note" style="font-size:1.05em; margin-top:1em;">
+  В этом отчёте нет строк с артикулом. Проверьте загруженный файл.
+</p>
+{% endif %}
+{% endblock %}
