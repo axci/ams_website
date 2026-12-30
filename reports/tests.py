@@ -34,10 +34,13 @@ Six areas:
 
 * **Ozon sales profit** — the uploaded Ozon «Отчёт по начислениям» is parsed and stored
   (:func:`reports.ozon_report.parse_ozon_workbook` / ``store_report``), then per product
-  ``ozon_net`` (Σ all accruals — revenue minus Ozon fees) minus our FIFO ``cogs`` =
-  ``profit`` is materialized into :class:`reports.models.OzonSaleProfit`
-  (``compute_report``). Account-level rows (без артикула) are excluded from the P&L; a
-  product with no lots surfaces ``shortfall_qty``; re-uploading a period replaces it.
+  ``ozon_net`` (Σ all accruals — revenue minus Ozon fees) minus ``cogs`` = ``profit`` is
+  materialized into :class:`reports.models.OzonSaleProfit` (``compute_report``). COGS is the
+  product's Ozon units valued at the profit report's own period unit cost
+  (:func:`reports.ozon_report.period_cogs_by_code`, reading ``ProfitEntry``), so the Ozon
+  report reconciles with «Отчёт прибыли (FIFO)» instead of drawing the oldest lots.
+  Account-level rows (без артикула) are excluded from the P&L; a product with no costed
+  profit line surfaces ``shortfall_qty``; re-uploading a period replaces it.
 """
 from datetime import date
 from decimal import Decimal
@@ -73,6 +76,7 @@ from reports.models import (
     OzonAdSpend,
     OzonReport,
     OzonSaleProfit,
+    ProfitEntry,
     Receipt,
     ReceiptCorrection,
     ReceiptCorrectionLine,
@@ -748,7 +752,20 @@ OZON_HEADER = [
     "ID начисления", "Дата начисления", "Группа услуг", "Тип начисления",
     "Артикул", "SKU", "Название товара", "Количество", "Сумма итого, руб.", "Схема работы",
 ]
-CODE2 = "УТ000099999"  # a code that has no receipt lots
+CODE2 = "УТ000099999"  # a code that has no receipt lots / no profit line
+
+
+def _profit_entry(code, d, qty, cogs, costed=None, revenue="0"):
+    """A materialized FIFO profit line (``reports.ProfitEntry``). The Ozon report values
+    the sold units at this line's unit cost (``cogs ÷ costed_qty``) for the period, so the
+    two reports reconcile. ``costed`` defaults to ``qty`` (fully costed)."""
+    return ProfitEntry.objects.create(
+        sale_number=f"S-{code}-{d}", sale_date=d, code=code, product="",
+        quantity=Decimal(qty), revenue=Decimal(revenue), cogs=Decimal(cogs),
+        costed_qty=Decimal(costed if costed is not None else qty),
+        shortfall_qty=Decimal("0"), profit=Decimal(revenue) - Decimal(cogs),
+        computed_at=timezone.now(),
+    )
 
 
 def _ozon_row(charge_type, code="", qty="0", amount="0", product="", group="Продажи",
@@ -845,11 +862,11 @@ class OzonParseTests(TestCase):
 
 
 class OzonComputeTests(TestCase):
-    """Aggregation + FIFO COGS → materialized OzonSaleProfit."""
+    """Aggregation + COGS (from the profit report's unit cost) → OzonSaleProfit."""
 
     def setUp(self):
-        # CODE lot: 100 units, landed 1000 → unit cost 10.00.
-        _receipt("00НФ-000900", date(2024, 8, 1), qty="100", line_sum="1000")
+        # CODE's profit-report cost for the period: unit cost 10.00 (50.00 over 5 units).
+        _profit_entry(CODE, date(2026, 12, 5), qty="5", cogs="50.00")
         (self.period, self.rows) = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(_sample_ozon_rows())))
         self.report = store_ozon_report(self.period, "accruals.xlsx", self.rows)
         compute_ozon_report(self.report)
@@ -878,16 +895,16 @@ class OzonComputeTests(TestCase):
             + p.advertising + p.other,
             p.ozon_net,
         )
-        # FIFO COGS: 10 units × 10.00 landed = 100.00; profit = net − cogs.
+        # COGS: 10 Ozon units × the profit report's 10.00 unit cost = 100.00.
         self.assertEqual(p.cogs, Decimal("100.00"))
         self.assertEqual(p.shortfall_qty, Decimal("0.000"))
         self.assertEqual(p.profit, Decimal("4150.00"))
 
-    def test_product_without_lots_has_shortfall(self):
+    def test_product_without_cost_has_shortfall(self):
         p = OzonSaleProfit.objects.get(report=self.report, code=CODE2)
         self.assertEqual(p.units, Decimal("3.000"))
         self.assertEqual(p.cogs, Decimal("0.00"))
-        self.assertEqual(p.shortfall_qty, Decimal("3.000"))  # no lot → cost missing, surfaced
+        self.assertEqual(p.shortfall_qty, Decimal("3.000"))  # no profit line → cost missing
         self.assertEqual(p.ozon_net, Decimal("300.00"))
         self.assertEqual(p.profit, Decimal("300.00"))
 
@@ -907,7 +924,7 @@ class OzonProfitAdminViewTests(TestCase):
         user = get_user_model().objects.create_superuser("ozon_admin", "oz@example.com", "pw")
         self.client = Client()
         self.client.force_login(user)
-        _receipt("00НФ-000900", date(2024, 8, 1), qty="100", line_sum="1000")
+        _profit_entry(CODE, date(2026, 12, 5), qty="5", cogs="50.00")  # unit cost 10.00
 
     def test_upload_creates_report_and_profit(self):
         data = _ozon_xlsx_bytes(_sample_ozon_rows())
@@ -979,7 +996,7 @@ class OzonAdvertisingComputeTests(TestCase):
     """Advertising folded into the per-product profit, matched by SKU."""
 
     def setUp(self):
-        _receipt("00НФ-000900", date(2024, 8, 1), qty="100", line_sum="1000")  # CODE unit cost 10
+        _profit_entry(CODE, date(2026, 12, 5), qty="5", cogs="50.00")  # CODE unit cost 10.00
         period, rows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(_sample_ozon_rows())))
         self.report = store_ozon_report(period, "accruals.xlsx", rows)
         # SKU 111 → CODE (matched, 300); SKU 999 → no code (unmatched, 20).
@@ -1026,7 +1043,7 @@ class OzonAdvertisingAdminTests(TestCase):
         user = get_user_model().objects.create_superuser("ozon_ad", "ozad@example.com", "pw")
         self.client = Client()
         self.client.force_login(user)
-        _receipt("00НФ-000900", date(2024, 8, 1), qty="100", line_sum="1000")
+        _profit_entry(CODE, date(2026, 12, 5), qty="5", cogs="50.00")  # unit cost 10.00
 
     def test_upload_both_files_attributes_advertising(self):
         accruals = SimpleUploadedFile("accruals.xlsx", _ozon_xlsx_bytes(_sample_ozon_rows()))
@@ -1058,3 +1075,51 @@ class OzonAdvertisingAdminTests(TestCase):
         click, other = account_level_breakdown(report)
         self.assertEqual(click, Decimal("-1000.00"))  # the «Оплата за клик» account-level row
         self.assertEqual(other, Decimal("0.00"))       # nothing else account-level in the sample
+
+
+class OzonCogsReconcilesWithProfitReportTests(TestCase):
+    """The Ozon report's COGS must agree with «Отчёт прибыли (FIFO)» — it draws the lots
+    that *remained* when the goods sold, not the oldest lots. This is the 3220-vs-4120 bug:
+    the standalone replay used to cost each product's Ozon units from the start of history
+    (its cheapest lots), under-stating COGS whenever the cost had risen."""
+
+    def test_cogs_uses_remaining_dec_lot_not_oldest(self):
+        # Two lots, cost rising: 10 @ 10.00 (Jan), then 10 @ 15.00 (Nov).
+        _receipt("R1", date(2026, 1, 10), qty="10", line_sum="100")   # unit 10.00 (oldest)
+        _receipt("R2", date(2026, 11, 10), qty="10", line_sum="150")  # unit 15.00 (remaining in Dec)
+        # A non-Ozon sale in June consumes the whole cheap Jan lot, so only the 15.00 lot
+        # is left by December.
+        _sale("S-JUN", date(2026, 6, 1), qty="10", line_sum="200")
+        # The December sale (recorded in 1С too) draws 5 from the remaining 15.00 lot → 75.00.
+        _sale("S-DEC", date(2026, 12, 5), qty="5", line_sum="400")
+        call_command("compute_cogs", stdout=StringIO())
+
+        # Sanity: the profit report cost the December sale at the remaining (dearer) lot.
+        dec = ProfitEntry.objects.filter(code=CODE, sale_date=date(2026, 12, 5))
+        self.assertEqual(sum((e.cogs for e in dec), Decimal("0")), Decimal("75.00"))
+
+        # Ozon sold the same 5 units that December; its COGS must match the profit report.
+        rows = [_ozon_row("Сумма реализации", CODE, qty="5", amount="400",
+                          product="X", sku="111", d=date(2026, 12, 5))]
+        period, orows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(rows)))
+        report = store_ozon_report(period, "accruals.xlsx", orows)
+        compute_ozon_report(report)
+
+        p = OzonSaleProfit.objects.get(report=report, code=CODE)
+        self.assertEqual(p.units, Decimal("5.000"))
+        self.assertEqual(p.cogs, Decimal("75.00"))      # remaining Dec lot @15 — NOT 50 (oldest @10)
+        self.assertEqual(p.shortfall_qty, Decimal("0.000"))
+
+    def test_fallback_to_most_recent_costed_unit_when_no_in_period_sale(self):
+        # The product was sold (and costed) only in November; Ozon reports it sold in December
+        # but 1С has no December sale → fall back to the most-recent costed unit cost (15.00).
+        _profit_entry(CODE, date(2026, 11, 20), qty="4", cogs="60.00")  # unit 15.00
+        rows = [_ozon_row("Сумма реализации", CODE, qty="2", amount="100",
+                          product="X", sku="111", d=date(2026, 12, 3))]
+        period, orows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(rows)))
+        report = store_ozon_report(period, "accruals.xlsx", orows)
+        compute_ozon_report(report)
+
+        p = OzonSaleProfit.objects.get(report=report, code=CODE)
+        self.assertEqual(p.cogs, Decimal("30.00"))      # 2 × 15.00 (fallback)
+        self.assertEqual(p.shortfall_qty, Decimal("0.000"))

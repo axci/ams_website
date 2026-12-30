@@ -3,6 +3,10 @@ uploaded Ozon reports, from the already-stored raw accruals and the current FIFO
 data. DB-only (reads no file) — run it after a 1С cost sync to refresh COGS without
 re-uploading, mirroring how ``compute_cogs`` is re-runnable.
 
+COGS is taken from the profit report's own costing (``reports.ProfitEntry``), so run
+``compute_cogs`` FIRST — this command reads the cost it produced. Until then a product's
+COGS falls back / shows as «без себестоимости».
+
     manage.py compute_ozon_profit            # all reports
     manage.py compute_ozon_profit 3          # report id 3
 """

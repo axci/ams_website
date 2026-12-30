@@ -7,16 +7,17 @@ Pipeline (all here; the admin just calls these):
    reordering), returning the period and raw accrual dicts.
 2. ``store_report`` — persist :class:`~reports.models.OzonReport` + raw
    :class:`~reports.models.OzonAccrual` rows (replacing any report for the same period).
-3. ``compute_report`` — aggregate per product (``code`` = Артикул), FIFO-cost the sold
-   units by reusing the costing engine read-only, and materialize
+3. ``compute_report`` — aggregate per product (``code`` = Артикул), cost the sold units
+   at the FIFO profit report's own unit cost for the period, and materialize
    :class:`~reports.models.OzonSaleProfit`.
 4. ``build_rows`` / ``build_ozon_xlsx`` — render the per-product report.
 
 ``ozon_net`` per product is Σ of all that code's accruals (revenue minus every Ozon
-fee); COGS is the FIFO landed cost of the sold units (see :func:`fifo_cogs_by_code`);
-profit = ``ozon_net − cogs``. Account-level charges (no Артикул — advertising,
-subscriptions, …) are stored but excluded from the per-product P&L; their total is
-offered separately (:func:`account_level_fees_total`).
+fee); COGS is each product's Ozon units valued at the FIFO profit report's own unit
+cost for the period, so this report reconciles with «Отчёт прибыли (FIFO)» (see
+:func:`period_cogs_by_code`); profit = ``ozon_net − cogs``. Account-level charges (no
+Артикул — advertising, subscriptions, …) are stored but excluded from the per-product
+P&L; their total is offered separately (:func:`account_level_fees_total`).
 """
 import datetime
 import re
@@ -31,13 +32,6 @@ from django.utils import timezone
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .cogs_assembly import (
-    addexpense_freight,
-    assemble_inbound,
-    orphan_sales_corrections,
-    receipt_corrections,
-)
-from .costing import Draw, Lot, run_fifo
 from .profit_report import _money, _qty  # shared formatting
 
 # --- charge-type classification (display buckets; `other` is the residual) ----
@@ -388,48 +382,76 @@ def aggregate_by_code(report):
     return agg
 
 
-def fifo_cogs_by_code(units_by_code, as_of):
-    """FIFO landed cost of ``units_by_code`` ({code: qty}) as of ``as_of`` (the period
-    end). Reuses the shared assembly to build each product's inbound lots (dated ≤
-    ``as_of``) and draws the sold quantity through them. Returns {code: (cogs,
-    shortfall_qty)} — shortfall is the quantity with no lot (cost missing)."""
+def period_cogs_by_code(units_by_code, period_from, period_to):
+    """COGS for each code's Ozon ``units`` ({code: qty}), valued at the **FIFO profit
+    report's own unit cost** for the period so the Ozon report reconciles with «Отчёт
+    прибыли (FIFO)». Returns ``{code: (cogs, shortfall_qty)}``.
+
+    For each code the unit cost is ``Σcogs / Σcosted_qty`` over that product's costed
+    :class:`~reports.models.ProfitEntry` sale lines dated within the period, and the Ozon
+    units are multiplied by it. A product's FIFO unit cost does not depend on which channel
+    sold it, so this is exactly the cost the profit report assigns that product's sales in
+    the period — which is why the two agree. (The earlier standalone replay drew each
+    product's Ozon units from its *oldest* lots, because it replayed no prior consumption,
+    and so systematically under-stated COGS for any product whose cost had risen.)
+
+    Falls back, for a code Ozon sold but 1С booked no *costed* sale of in the period, to
+    that code's most-recent costed unit cost at or before ``period_to``. A code with no
+    costed profit line at all (``compute_cogs`` never gave it a cost — e.g. it predates the
+    opening balances) has no basis in the books, so its whole quantity is returned as
+    ``shortfall_qty`` rather than guessed.
+
+    Requires ``compute_cogs`` to have populated ``ProfitEntry``; ``compute_ozon_profit``
+    re-runs this after a cost refresh.
+    """
+    from .models import ProfitEntry
+
     wanted = {c: q for c, q in units_by_code.items() if q and q > 0}
     if not wanted:
         return {}
-    freight, _orphan = addexpense_freight()
-    inbound = assemble_inbound(
-        freight, orphan_corr=orphan_sales_corrections(), rcorr=receipt_corrections(),
-    )
-    lots = [
-        Lot(code=r.code, date=r.date, rank=i, qty=r.qty, cost=r.cost)
-        for i, r in enumerate(inbound)
-        if r.code in wanted and r.date <= as_of
-    ]
-    draws = []
-    uid_code = []
-    for code, qty in wanted.items():
-        uid = len(uid_code)
-        uid_code.append(code)
-        draws.append(Draw(code=code, date=as_of, rank=uid, qty=qty, is_sale=True, uid=uid))
-    results, _stats = run_fifo(lots, draws)
+    codes = list(wanted)
+
+    # Unit cost from the profit report's costed sale lines dated inside the period.
+    unit = {}
+    for r in (
+        ProfitEntry.objects
+        .filter(code__in=codes, sale_date__gte=period_from, sale_date__lte=period_to)
+        .values("code").annotate(c=Sum("cogs"), q=Sum("costed_qty"))
+    ):
+        if r["q"] and r["q"] > 0:
+            unit[r["code"]] = r["c"] / r["q"]
+
+    # Fallback for codes with no costed in-period sale: the most-recent costed day's unit
+    # cost at/under period_to (grouped per day, ordered ascending → last write per code wins).
+    missing = [c for c in codes if c not in unit]
+    if missing:
+        for r in (
+            ProfitEntry.objects
+            .filter(code__in=missing, sale_date__lte=period_to, costed_qty__gt=0)
+            .values("code", "sale_date").annotate(c=Sum("cogs"), q=Sum("costed_qty"))
+            .order_by("code", "sale_date")
+        ):
+            if r["q"] and r["q"] > 0:
+                unit[r["code"]] = r["c"] / r["q"]
+
     out = {}
-    for uid, code in enumerate(uid_code):
-        res = results.get(uid)
-        if res is None:
-            out[code] = (Decimal("0.00"), wanted[code])
+    for code, qty in wanted.items():
+        u = unit.get(code)
+        if u is None:
+            out[code] = (Decimal("0.00"), qty)  # no FIFO cost in the books → shortfall
         else:
-            out[code] = (res.cogs, res.shortfall_qty)
+            out[code] = ((u * qty).quantize(Decimal("0.01"), ROUND_HALF_UP), Decimal("0"))
     return out
 
 
 def compute_report(report):
-    """Aggregate + FIFO-cost + materialize :class:`OzonSaleProfit` for ``report``.
-    Returns the number of product rows written."""
+    """Aggregate + cost (at the profit report's period unit cost) + materialize
+    :class:`OzonSaleProfit` for ``report``. Returns the number of product rows written."""
     from .models import OzonSaleProfit
 
     agg = aggregate_by_code(report)
-    cogs_map = fifo_cogs_by_code(
-        {c: a["units"] for c, a in agg.items()}, report.period_to,
+    cogs_map = period_cogs_by_code(
+        {c: a["units"] for c, a in agg.items()}, report.period_from, report.period_to,
     )
     ad_by_code, _matched, _unmatched = ad_spend_by_code(report)
     now = timezone.now()
