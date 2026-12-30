@@ -64,11 +64,13 @@ from reports.cogs_assembly import (
     orphan_sales_corrections,
     receipt_corrections,
 )
-from reports.costing import Draw, Lot, Transform, WriteoffCost, run_fifo
+from reports.costing import Draw, Lot, Transform, WriteoffCost, run_average, run_fifo
 from reports.inventory_report import build_inventory_rows, is_prior_year_loss
 from reports.models import (
     AddExpense,
     AddExpenseLine,
+    AvgProfitEntry,
+    AvgProfitProductYear,
     CommissionReport,
     CommissionReportLine,
     ExtraCostInCogs,
@@ -95,6 +97,7 @@ from reports.models import (
     TransferLine,
 )
 from reports.product_ledger import build_product_ledger
+from reports.profit_report import build_profit_rows
 from reports.ozon_report import (
     account_level_breakdown,
     account_level_fees_total,
@@ -1281,3 +1284,162 @@ class OzonBundleAdminUploadTests(TestCase):
         p = OzonSaleProfit.objects.get(report=report, code="НФ-00000628")
         self.assertEqual(p.cogs, Decimal("100.00"))          # now costed from components
         self.assertEqual(p.shortfall_qty, Decimal("0.000"))
+
+
+# --- Average-cost profit report ---------------------------------------------
+
+class AverageCostEngineTests(TestCase):
+    """The moving (perpetual) weighted-average engine `run_average`, contrasted with FIFO."""
+
+    def test_moving_average_vs_fifo(self):
+        # Two receipts, rising cost: 10@10 then 10@20. One sale of 5.
+        lots = [
+            Lot(code="X", date=date(2026, 1, 1), rank=0, qty=Decimal("10"), cost=Decimal("100")),
+            Lot(code="X", date=date(2026, 2, 1), rank=1, qty=Decimal("10"), cost=Decimal("200")),
+        ]
+        draws = [Draw(code="X", date=date(2026, 3, 1), rank=0, qty=Decimal("5"), is_sale=True, uid=0)]
+        avg, _ = run_average(lots, draws)
+        fifo, _ = run_fifo(lots, draws)
+        self.assertEqual(avg[0].cogs, Decimal("75.00"))   # 5 × (300/20) = 5 × 15
+        self.assertEqual(fifo[0].cogs, Decimal("50.00"))  # 5 × 10 (oldest lot)
+
+    def test_average_updates_after_receipt(self):
+        # Draw before the second receipt is at the old average; after, at the blended one.
+        lots = [
+            Lot(code="X", date=date(2026, 1, 1), rank=0, qty=Decimal("10"), cost=Decimal("100")),
+            Lot(code="X", date=date(2026, 3, 1), rank=1, qty=Decimal("10"), cost=Decimal("200")),
+        ]
+        draws = [
+            Draw(code="X", date=date(2026, 2, 1), rank=0, qty=Decimal("4"), is_sale=True, uid=0),
+            Draw(code="X", date=date(2026, 4, 1), rank=1, qty=Decimal("2"), is_sale=True, uid=1),
+        ]
+        res, _ = run_average(lots, draws)
+        self.assertEqual(res[0].cogs, Decimal("40.00"))    # 4 × 10
+        self.assertEqual(res[1].cogs, Decimal("32.50"))    # 2 × ((60+200)/16) = 2 × 16.25
+
+    def test_shortfall_when_stock_runs_out(self):
+        lots = [Lot(code="X", date=date(2026, 1, 1), rank=0, qty=Decimal("3"), cost=Decimal("30"))]
+        draws = [Draw(code="X", date=date(2026, 2, 1), rank=0, qty=Decimal("5"), is_sale=True, uid=0)]
+        res, _ = run_average(lots, draws)
+        self.assertEqual(res[0].cogs, Decimal("30.00"))         # only the 3 on hand, @10
+        self.assertEqual(res[0].costed_qty, Decimal("3"))
+        self.assertEqual(res[0].shortfall_qty, Decimal("2"))
+
+    def test_writeoff_consumes_at_average(self):
+        lots = [Lot(code="X", date=date(2026, 1, 1), rank=0, qty=Decimal("10"), cost=Decimal("100"))]
+        draws = [
+            Draw(code="X", date=date(2026, 2, 1), rank=0, qty=Decimal("4"), is_sale=False, uid=-1),
+            Draw(code="X", date=date(2026, 3, 1), rank=1, qty=Decimal("3"), is_sale=True, uid=0),
+        ]
+        res, stats = run_average(lots, draws)
+        self.assertEqual(stats.writeoff_cost, Decimal("40.00"))  # 4 × 10, not a profit row
+        self.assertEqual(res[0].cogs, Decimal("30.00"))          # avg unchanged → 3 × 10
+
+    def test_kitting_costs_components_at_average(self):
+        lots = [
+            Lot(code="A", date=date(2026, 1, 1), rank=0, qty=Decimal("10"), cost=Decimal("100")),  # @10
+            Lot(code="B", date=date(2026, 1, 1), rank=1, qty=Decimal("10"), cost=Decimal("200")),  # @20
+        ]
+        transforms = [Transform(
+            date=date(2026, 2, 1), rank=0,
+            consume=(("A", Decimal("2")), ("B", Decimal("1"))), produce=(("KIT", Decimal("1")),),
+            ref="Сборка 1", is_assembly=True,
+        )]
+        draws = [Draw(code="KIT", date=date(2026, 3, 1), rank=0, qty=Decimal("1"), is_sale=True, uid=0)]
+        res, _ = run_average(lots, draws, transforms=transforms)
+        self.assertEqual(res[0].cogs, Decimal("40.00"))   # 2×10 + 1×20, carried into the kit
+
+
+class AverageCostComputeTests(TestCase):
+    """`compute_avg_cogs` end-to-end: AvgProfitEntry + summary, independent of the FIFO tables."""
+
+    def setUp(self):
+        _receipt("R1", date(2026, 1, 10), qty="10", line_sum="100")   # CODE @10
+        _receipt("R2", date(2026, 2, 10), qty="10", line_sum="300")   # CODE @30
+        _sale("S1", date(2026, 3, 1), qty="5", line_sum="500")        # CODE, 5 sold
+        call_command("compute_avg_cogs", stdout=StringIO())
+
+    def test_entry_uses_moving_average(self):
+        e = AvgProfitEntry.objects.get(code=CODE)
+        self.assertEqual(e.quantity, Decimal("5.000"))
+        self.assertEqual(e.revenue, Decimal("500.00"))
+        self.assertEqual(e.cogs, Decimal("100.00"))     # 5 × ((100+300)/20) = 5 × 20
+        self.assertEqual(e.costed_qty, Decimal("5.000"))
+        self.assertEqual(e.shortfall_qty, Decimal("0.000"))
+        self.assertEqual(e.profit, Decimal("400.00"))
+
+    def test_summary_row(self):
+        s = AvgProfitProductYear.objects.get(code=CODE, year=2026)
+        self.assertEqual(s.revenue, Decimal("500.00"))
+        self.assertEqual(s.cogs, Decimal("100.00"))
+        self.assertEqual(s.profit, Decimal("400.00"))
+        self.assertEqual(s.quantity, Decimal("5.000"))
+        self.assertEqual(s.lines, 1)
+
+    def test_independent_from_fifo(self):
+        # The FIFO report costs the same sale at the oldest lot (@10) → 50; average → 100.
+        call_command("compute_cogs", stdout=StringIO())
+        from reports.models import ProfitEntry
+        self.assertEqual(ProfitEntry.objects.get(code=CODE).cogs, Decimal("50.00"))
+        self.assertEqual(AvgProfitEntry.objects.get(code=CODE).cogs, Decimal("100.00"))
+
+
+class ProfitReportRenderTests(TestCase):
+    """The shared `build_profit_rows` renders both reports from their own models."""
+
+    def setUp(self):
+        _receipt("R1", date(2026, 1, 10), qty="10", line_sum="100")   # @10
+        _receipt("R2", date(2026, 2, 10), qty="10", line_sum="300")   # @30
+        _sale("S1", date(2026, 3, 1), qty="5", line_sum="500")
+        call_command("compute_cogs", stdout=StringIO())
+        call_command("compute_avg_cogs", stdout=StringIO())
+
+    def test_fifo_rows_default_models(self):
+        _rows, totals, _meta = build_profit_rows("code", {"product": CODE})
+        self.assertEqual(totals["revenue"], Decimal("500.00"))
+        self.assertEqual(totals["cogs"], Decimal("50.00"))     # FIFO (oldest lot)
+
+    def test_average_rows_with_avg_models(self):
+        _rows, totals, _meta = build_profit_rows(
+            "code", {"product": CODE},
+            entry_model=AvgProfitEntry, summary_model=AvgProfitProductYear,
+        )
+        self.assertEqual(totals["revenue"], Decimal("500.00"))
+        self.assertEqual(totals["cogs"], Decimal("100.00"))    # moving average
+
+
+class AvgProfitReportViewTests(TestCase):
+    """The average-cost report admin view renders on-screen and as .xlsx; FIFO still works."""
+
+    def setUp(self):
+        user = get_user_model().objects.create_superuser("avg", "avg@example.com", "pw")
+        self.client = Client()
+        self.client.force_login(user)
+        _receipt("R1", date(2026, 1, 10), qty="10", line_sum="100")
+        _receipt("R2", date(2026, 2, 10), qty="10", line_sum="300")
+        _sale("S1", date(2026, 3, 1), qty="5", line_sum="500")
+        call_command("compute_cogs", stdout=StringIO())
+        call_command("compute_avg_cogs", stdout=StringIO())
+
+    def test_avg_report_renders(self):
+        resp = self.client.get(reverse("admin:reports_avgprofit_report"), {"product": CODE})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, CODE)
+        self.assertContains(resp, "500.00")   # revenue
+        self.assertContains(resp, "100.00")   # average cogs
+        self.assertContains(resp, "средней")  # the method note
+
+    def test_avg_report_xlsx(self):
+        resp = self.client.get(
+            reverse("admin:reports_avgprofit_report"), {"product": CODE, "format": "xlsx"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("spreadsheetml", resp["Content-Type"])
+        self.assertTrue(resp["Content-Disposition"].endswith('.xlsx"'))
+        wb = openpyxl.load_workbook(BytesIO(resp.content))
+        self.assertIn("средн", wb["profit"]["A1"].value.casefold())
+
+    def test_fifo_report_still_renders(self):
+        resp = self.client.get(reverse("admin:reports_profit_report"), {"product": CODE})
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "50.00")    # FIFO cogs, unaffected by the parameterization

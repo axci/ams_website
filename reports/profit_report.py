@@ -52,68 +52,75 @@ def normalize_group_by(value):
 # table each request, which is what made the admin hang. We cache the small,
 # rarely-changing lookups (distinct products / dropdown values) per process for a
 # few minutes; the table is only rebuilt by compute_cogs (off-hours), so briefly
-# stale options are harmless.
+# stale options are harmless. Caches are keyed by model class so the FIFO and
+# average-cost reports (same code, different models) don't share each other's entries.
 _CACHE_TTL = 300  # seconds
-_index_cache = {"ts": 0.0, "codes": None, "pairs": None}
-_options_cache = {"ts": 0.0, "data": None}
-_years_cache = {"ts": 0.0, "data": None}
+_index_cache = {}    # summary_model -> {"ts", "codes", "pairs"}
+_options_cache = {}  # entry_model -> {"ts", "data"}
+_years_cache = {}    # summary_model -> {"ts", "data"}
 
 
-def _product_index():
+def _default_models():
+    """The FIFO report's (entry, summary) models — the defaults when a caller passes none."""
+    from .models import ProfitEntry, ProfitProductYear
+    return ProfitEntry, ProfitProductYear
+
+
+def _product_index(summary_model=None):
     """``(codes_set, [(code, product), …])`` — distinct sold products, cached. Backed
-    by the small :class:`ProfitProductYear` summary (a few thousand rows), so resolving
-    a product-name search to codes never scans the whole ``ProfitEntry`` table."""
-    from .models import ProfitProductYear
-
+    by the small summary model (a few thousand rows), so resolving a product-name search
+    to codes never scans the whole per-sale-line table."""
+    if summary_model is None:
+        summary_model = _default_models()[1]
     now = time.time()
-    c = _index_cache
-    if c["pairs"] is not None and (now - c["ts"]) < _CACHE_TTL:
+    c = _index_cache.get(summary_model)
+    if c and c["pairs"] is not None and (now - c["ts"]) < _CACHE_TTL:
         return c["codes"], c["pairs"]
     seen, pairs = set(), []
     # .order_by(...) before .distinct() so the Meta ordering columns aren't folded
     # into the SELECT DISTINCT (which would defeat the de-duplication).
     for code, product in (
-        ProfitProductYear.objects.order_by("code", "product")
+        summary_model.objects.order_by("code", "product")
         .values_list("code", "product").distinct()
     ):
         if code and code not in seen:
             seen.add(code)
             pairs.append((code, product))
-    c.update(ts=now, codes=seen, pairs=pairs)
-    return c["codes"], c["pairs"]
+    _index_cache[summary_model] = {"ts": now, "codes": seen, "pairs": pairs}
+    return seen, pairs
 
 
-def summary_years():
+def summary_years(summary_model=None):
     """Distinct years in the profit summary, newest first (cached). Powers the
     report's «Год» dropdown."""
-    from .models import ProfitProductYear
-
+    if summary_model is None:
+        summary_model = _default_models()[1]
     now = time.time()
-    c = _years_cache
-    if c["data"] is not None and (now - c["ts"]) < _CACHE_TTL:
+    c = _years_cache.get(summary_model)
+    if c and c["data"] is not None and (now - c["ts"]) < _CACHE_TTL:
         return c["data"]
     # .order_by() clears the Meta ordering so its columns aren't folded into the
     # DISTINCT (which would duplicate years on sqlite and error on Postgres).
     years = sorted(
-        {y for y in ProfitProductYear.objects.order_by().values_list("year", flat=True).distinct() if y},
+        {y for y in summary_model.objects.order_by().values_list("year", flat=True).distinct() if y},
         reverse=True,
     )
-    c.update(ts=now, data=years)
+    _years_cache[summary_model] = {"ts": now, "data": years}
     return years
 
 
-def resolve_product_codes(value):
+def resolve_product_codes(value, summary_model=None):
     """Codes for a product filter value: an exact номенклатуры ``code`` (indexed
     lookup on the summary, no scan) or, failing that, every code whose product name
     contains the text (from the cached product index)."""
-    from .models import ProfitProductYear
-
+    if summary_model is None:
+        summary_model = _default_models()[1]
     value = (value or "").strip()
     if not value:
         return []
-    if ProfitProductYear.objects.filter(code=value).exists():  # indexed — fast
+    if summary_model.objects.filter(code=value).exists():  # indexed — fast
         return [value]
-    _codes, pairs = _product_index()
+    _codes, pairs = _product_index(summary_model)
     needle = value.casefold()
     found, seen = [], set()
     for code, product in pairs:
@@ -123,10 +130,10 @@ def resolve_product_codes(value):
     return found
 
 
-def _filtered_qs(filters):
-    from .models import ProfitEntry
-
-    qs = ProfitEntry.objects.all()
+def _filtered_qs(filters, entry_model=None, summary_model=None):
+    if entry_model is None:
+        entry_model = _default_models()[0]
+    qs = entry_model.objects.all()
     if filters.get("date_from"):
         qs = qs.filter(sale_date__gte=filters["date_from"])
     if filters.get("date_to"):
@@ -136,28 +143,28 @@ def _filtered_qs(filters):
     if filters.get("product"):
         # One product: resolve to code(s) and filter on the indexed `code` column
         # (code__in=[] → an empty report, not the whole table).
-        qs = qs.filter(code__in=resolve_product_codes(filters["product"]))
+        qs = qs.filter(code__in=resolve_product_codes(filters["product"], summary_model))
     for field in FILTER_FIELDS:
         if filters.get(field):
             qs = qs.filter(**{field: filters[field]})
     return qs
 
 
-def filter_options(force=False):
+def filter_options(entry_model=None, force=False):
     """Distinct values for the report's filter dropdowns (organization / warehouse
     / price type). Cached per process for a few minutes (each is a table scan)."""
-    from .models import ProfitEntry
-
+    if entry_model is None:
+        entry_model = _default_models()[0]
     now = time.time()
-    c = _options_cache
-    if not force and c["data"] is not None and (now - c["ts"]) < _CACHE_TTL:
+    c = _options_cache.get(entry_model)
+    if not force and c and c["data"] is not None and (now - c["ts"]) < _CACHE_TTL:
         return c["data"]
     opts = {}
     for field in FILTER_FIELDS:
         opts[field] = sorted(
-            v for v in ProfitEntry.objects.values_list(field, flat=True).distinct() if v
+            v for v in entry_model.objects.values_list(field, flat=True).distinct() if v
         )
-    c.update(ts=now, data=opts)
+    _options_cache[entry_model] = {"ts": now, "data": opts}
     return opts
 
 
@@ -180,11 +187,13 @@ def _margin(profit, revenue):
     return (profit / revenue) if revenue else None
 
 
-def summarize_entries_by_code_year(entries, computed_at):
-    """Roll up :class:`ProfitEntry` rows into per-(code, year) ``ProfitProductYear``
-    rows (unsaved). ``compute_cogs`` calls this to build the summary in the same pass
-    that rebuilds ``ProfitEntry``, so the two always agree."""
-    from .models import ProfitProductYear
+def summarize_entries_by_code_year(entries, computed_at, model=None):
+    """Roll up per-sale-line profit rows into per-(code, year) summary rows (unsaved).
+    ``compute_cogs`` / ``compute_avg_cogs`` call this to build the summary in the same pass
+    that rebuilds the per-line table, so the two always agree. ``model`` is the summary
+    model to instantiate (defaults to the FIFO :class:`ProfitProductYear`)."""
+    if model is None:
+        model = _default_models()[1]
 
     acc = {}
     for e in entries:
@@ -205,7 +214,7 @@ def summarize_entries_by_code_year(entries, computed_at):
         a["shortfall_qty"] += e.shortfall_qty
         a["lines"] += 1
     return [
-        ProfitProductYear(code=code, year=year, computed_at=computed_at, **vals)
+        model(code=code, year=year, computed_at=computed_at, **vals)
         for (code, year), vals in acc.items()
     ]
 
@@ -223,16 +232,17 @@ def _summary_eligible(group_by, filters):
     )
 
 
-def _summary_rows(group_by, filters, limit):
-    """``(rows, totals, meta)`` from the ``ProfitProductYear`` summary — the fast path
+def _summary_rows(group_by, filters, limit, summary_model=None):
+    """``(rows, totals, meta)`` from the per-(code, year) summary model — the fast path
     for the «по товарам» and «по годам» views (a scan of a few thousand rows)."""
-    from .models import ProfitProductYear
+    if summary_model is None:
+        summary_model = _default_models()[1]
 
-    qs = ProfitProductYear.objects.all()
+    qs = summary_model.objects.all()
     if filters.get("year"):
         qs = qs.filter(year=filters["year"])
     if filters.get("product"):
-        qs = qs.filter(code__in=resolve_product_codes(filters["product"]))
+        qs = qs.filter(code__in=resolve_product_codes(filters["product"], summary_model))
 
     key, order = ("year", ["-year"]) if group_by == "year" else ("code", ["-revenue"])
     ann = {
@@ -291,21 +301,23 @@ def _summary_rows(group_by, filters, limit):
     return rows, totals, meta
 
 
-def build_profit_rows(group_by, filters, limit=HTML_ROW_LIMIT):
+def build_profit_rows(group_by, filters, limit=HTML_ROW_LIMIT, entry_model=None, summary_model=None):
     """Return ``(rows, totals, meta)`` for the chosen grouping.
 
     ``rows`` is a list of dicts (label + raw Decimals + display strings), capped at
     ``limit`` (None = no cap). ``totals`` is the uncapped grand total. ``meta`` notes
     whether the display was truncated and the full group count. By-code / by-year
-    rollups with no sub-year filter are served from the fast ``ProfitProductYear``
-    summary; everything else reads ``ProfitEntry``.
+    rollups with no sub-year filter are served from the fast summary model; everything
+    else reads the per-sale-line model. ``entry_model`` / ``summary_model`` default to the
+    FIFO report's (:class:`ProfitEntry` / :class:`ProfitProductYear`); the average-cost
+    report passes its own.
     """
     group_by = normalize_group_by(group_by)
     if _summary_eligible(group_by, filters):
-        return _summary_rows(group_by, filters, limit)
+        return _summary_rows(group_by, filters, limit, summary_model)
 
     conf = GROUP_BY[group_by]
-    qs = _filtered_qs(filters)
+    qs = _filtered_qs(filters, entry_model, summary_model)
 
     if group_by == "month":
         grouped = qs.annotate(_g=TruncMonth("sale_date")).values("_g")
@@ -412,11 +424,15 @@ _COLUMNS = [
 ]
 
 
-def build_profit_xlsx(group_by, filters):
+def build_profit_xlsx(group_by, filters, entry_model=None, summary_model=None,
+                      title="Отчёт прибыли (FIFO)"):
     """Return the profit report (all rows, uncapped) for the chosen grouping as
-    formatted .xlsx bytes."""
+    formatted .xlsx bytes. ``title`` is the sheet's heading (the average-cost report
+    passes its own); ``entry_model`` / ``summary_model`` default to the FIFO models."""
     group_by = normalize_group_by(group_by)
-    rows, totals, meta = build_profit_rows(group_by, filters, limit=None)
+    rows, totals, meta = build_profit_rows(
+        group_by, filters, limit=None, entry_model=entry_model, summary_model=summary_model,
+    )
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -430,7 +446,7 @@ def build_profit_xlsx(group_by, filters):
     ncols = 1 + len(_COLUMNS)
 
     # Title + the active filters.
-    ws.cell(row=1, column=1, value=f"Отчёт прибыли (FIFO) — по: {meta['group_label']}").font = Font(bold=True, size=14)
+    ws.cell(row=1, column=1, value=f"{title} — по: {meta['group_label']}").font = Font(bold=True, size=14)
     bits = []
     if filters.get("year"):
         bits.append(f"год: {filters['year']}")

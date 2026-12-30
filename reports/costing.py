@@ -411,3 +411,94 @@ def run_fifo(lots, draws, transforms=(), trace=None, produced_out=None, writeoff
             stats.leftover_cost += (item[0] * item[1])
     stats.leftover_cost = stats.leftover_cost.quantize(CENTS, ROUND_HALF_UP)
     return results, stats
+
+
+def run_average(lots, draws, transforms=()):
+    """Replay ``lots`` (inbound), ``transforms`` (kitting) and ``draws`` (outbound) per
+    code in date order under **moving (perpetual) weighted-average** costing.
+
+    Each code keeps a running ``[qty, value]``: a receipt adds to both; a draw (sale or
+    write-off) takes units at the current average unit cost (``value / qty``), leaving the
+    average unchanged; a kitting transform consumes its components at the running average
+    and produces the kit(s) at that exact consumed cost (value conserved through the
+    transformation). Same inputs and the same ``(date, phase, rank)`` ordering as
+    :func:`run_fifo` — inbound (phase 0) before transforms (1) before outbound (2) on a
+    given day — so the two engines reconcile on movements and differ only in the costing
+    rule.
+
+    Returns ``(results, stats)`` like :func:`run_fifo`: ``results`` maps each sale draw's
+    ``uid`` to a :class:`CostResult` (``extra_cogs`` is not tracked here, left 0) and
+    ``stats`` is a :class:`FifoStats`. Inputs are not mutated. A draw that exceeds the
+    running quantity costs what is on hand and reports the remainder as ``shortfall_qty``
+    (stock received before the opening-balance start), exactly as FIFO does.
+    """
+    events = [(lot.date, 0, lot.rank, lot) for lot in lots]
+    events += [(tf.date, 1, tf.rank, tf) for tf in transforms]
+    events += [(dr.date, 2, dr.rank, dr) for dr in draws]
+    events.sort(key=lambda e: (e[0], e[1], e[2]))
+
+    bal = {}  # code -> [qty_on_hand, value_on_hand]
+    results = {}
+    stats = FifoStats(lots=len(lots))
+
+    def _take(code, need):
+        """Draw ``need`` of ``code`` at the current average. Returns ``(cost, costed,
+        shortfall)``; ``cost`` is unquantized (callers round). Mutates ``bal``."""
+        need = _dec(need)
+        b = bal.get(code)
+        if need <= 0 or not b or b[0] <= 0:
+            return Decimal("0"), Decimal("0"), (need if need > 0 else Decimal("0"))
+        qty, value = b[0], b[1]
+        unit = value / qty
+        take = qty if qty < need else need
+        cost = take * unit
+        b[0] = qty - take
+        b[1] = value - cost
+        if b[0] <= 0:  # fully drawn — clear any residual value from rounding
+            b[0] = Decimal("0")
+            b[1] = Decimal("0")
+        shortfall = need - take
+        return cost, take, (shortfall if shortfall > 0 else Decimal("0"))
+
+    for _d, phase, rank, obj in events:
+        if phase == 0:  # inbound lot
+            if obj.qty > 0:
+                b = bal.setdefault(obj.code, [Decimal("0"), Decimal("0")])
+                b[0] += obj.qty
+                b[1] += obj.cost
+            continue
+        if phase == 1:  # kitting transform — consume at average, produce at consumed cost
+            stats.transforms += 1
+            total_cost = Decimal("0")
+            for ccode, cqty in obj.consume:
+                cost, _costed, shortfall = _take(ccode, cqty)
+                total_cost += cost
+                stats.transform_shortfall_qty += shortfall
+            produce = [(pc, _dec(pq)) for pc, pq in obj.produce if _dec(pq) > 0]
+            for (pcode, pqty), pcost in zip(produce, allocate(total_cost, [pq for _pc, pq in produce])):
+                b = bal.setdefault(pcode, [Decimal("0"), Decimal("0")])
+                b[0] += pqty
+                b[1] += pcost
+                stats.assembled_lots += 1
+                stats.assembled_cost += pcost
+            continue
+        # phase 2: outbound draw
+        cost, costed, shortfall = _take(obj.code, obj.qty)
+        cost = cost.quantize(CENTS, ROUND_HALF_UP)
+        if obj.is_sale:
+            results[obj.uid] = CostResult(
+                cogs=cost, costed_qty=costed, shortfall_qty=shortfall, extra_cogs=Decimal("0.00"))
+            stats.sale_lines += 1
+            stats.sale_cogs += cost
+            stats.sale_shortfall_qty += shortfall
+        else:
+            stats.writeoff_moves += 1
+            stats.writeoff_cost += cost
+            stats.writeoff_shortfall_qty += shortfall
+
+    stats.codes = len(bal)
+    for q, v in bal.values():
+        stats.leftover_qty += q
+        stats.leftover_cost += v
+    stats.leftover_cost = stats.leftover_cost.quantize(CENTS, ROUND_HALF_UP)
+    return results, stats

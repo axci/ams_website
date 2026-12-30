@@ -1055,6 +1055,101 @@ class ProfitProductYear(models.Model):
         return f"{self.code} {self.year}: {self.revenue} − {self.cogs} = {self.profit}"
 
 
+class AvgProfitEntry(models.Model):
+    """One costed sale line of the **average-cost** profit report, produced by the
+    ``compute_avg_cogs`` command (the moving weighted-average engine
+    :func:`reports.costing.run_average`). Identical in shape to :class:`ProfitEntry` — same
+    denormalized dimensions, same full-refresh rebuild — but ``cogs`` is the moving
+    (perpetual) weighted-average cost of the sold units rather than FIFO. The two reports
+    share the movement assembly (:mod:`reports.cogs_assembly`) and the rendering
+    (:mod:`reports.profit_report`), so they differ only by the costing rule. See
+    [[profit-report]]."""
+
+    sale_number = models.CharField("номер продажи", max_length=32, db_index=True)
+    sale_date = models.DateField("дата продажи", db_index=True)
+    code = models.CharField(
+        "код номенклатуры", max_length=32, blank=True, default="", db_index=True,
+        help_text="Код номенклатуры из 1С.",
+    )
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    counterparty = models.CharField(
+        "контрагент (покупатель)", max_length=255, blank=True, default="", db_index=True,
+    )
+    organization = models.CharField(
+        "организация", max_length=128, blank=True, default="", db_index=True,
+    )
+    warehouse = models.CharField(
+        "склад", max_length=128, blank=True, default="", db_index=True,
+    )
+    price_type = models.CharField("тип цены", max_length=64, blank=True, default="")
+    quantity = models.DecimalField("количество", max_digits=15, decimal_places=3, default=0)
+    revenue = models.DecimalField(
+        "выручка", max_digits=15, decimal_places=2, default=0,
+        help_text="Сумма строки продажи (из 1С).",
+    )
+    cogs = models.DecimalField(
+        "себестоимость (средняя)", max_digits=15, decimal_places=2, default=0,
+        help_text="Себестоимость проданного по средней скользящей (с учётом доставки и "
+        "корректировок). Относится только к «списанному» количеству (costed_qty).",
+    )
+    costed_qty = models.DecimalField(
+        "количество с себестоимостью", max_digits=15, decimal_places=3, default=0,
+        help_text="Количество, для которого на складе был остаток.",
+    )
+    shortfall_qty = models.DecimalField(
+        "количество без себестоимости", max_digits=15, decimal_places=3, default=0,
+        help_text="Количество без складского остатка (товар поступил до начального остатка). "
+        "Пока > 0 — себестоимость и прибыль по этим единицам занижены/завышены.",
+    )
+    profit = models.DecimalField(
+        "прибыль", max_digits=15, decimal_places=2, default=0,
+        help_text="Выручка − себестоимость (средняя). Завышена на строках с shortfall_qty > 0.",
+    )
+    computed_at = models.DateTimeField("рассчитано", db_index=True)
+
+    class Meta:
+        verbose_name = "строка прибыли (средняя)"
+        verbose_name_plural = "Прибыль (отчёт, средняя себестоимость)"
+        ordering = ["-sale_date", "sale_number", "id"]
+        indexes = [
+            models.Index(fields=["sale_date", "code"]),
+            models.Index(fields=["counterparty", "sale_date"]),
+            models.Index(fields=["organization", "sale_date"]),
+            models.Index(fields=["warehouse", "sale_date"]),
+        ]
+
+
+class AvgProfitProductYear(models.Model):
+    """Pre-aggregated average-cost profit per product per year — the fast source for the
+    average-cost report's product search and all-products / by-year overview. Built by
+    ``compute_avg_cogs`` in the same run that rebuilds :class:`AvgProfitEntry` (an in-memory
+    rollup), delete-all + bulk_create. The average-cost twin of :class:`ProfitProductYear`."""
+
+    code = models.CharField("код номенклатуры", max_length=32, db_index=True)
+    product = models.CharField("номенклатура", max_length=255, blank=True, default="")
+    year = models.PositiveIntegerField("год", db_index=True)
+    quantity = models.DecimalField("количество", max_digits=18, decimal_places=3, default=0)
+    revenue = models.DecimalField("выручка", max_digits=18, decimal_places=2, default=0)
+    cogs = models.DecimalField("себестоимость (средняя)", max_digits=18, decimal_places=2, default=0)
+    shortfall_qty = models.DecimalField(
+        "количество без себестоимости", max_digits=18, decimal_places=3, default=0,
+    )
+    profit = models.DecimalField("прибыль", max_digits=18, decimal_places=2, default=0)
+    lines = models.PositiveIntegerField("строк продаж", default=0)
+    computed_at = models.DateTimeField("рассчитано", db_index=True)
+
+    class Meta:
+        verbose_name = "прибыль по товару за год (средняя)"
+        verbose_name_plural = "Прибыль по товарам за год (средняя)"
+        ordering = ["-year", "-revenue"]
+        constraints = [
+            models.UniqueConstraint(fields=["code", "year"], name="uniq_avgprofit_code_year"),
+        ]
+
+    def __str__(self):
+        return f"{self.code} {self.year}: {self.revenue} − {self.cogs} = {self.profit}"
+
+
 class InventoryMovement(models.Model):
     """One costed inventory movement — the materialized inventory movement report,
     produced by ``compute_cogs`` in the same FIFO replay that rebuilds

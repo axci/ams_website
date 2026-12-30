@@ -45,6 +45,8 @@ from .ozon_report import build_rows as build_ozon_rows
 from .models import (
     AddExpense,
     AddExpenseLine,
+    AvgProfitEntry,
+    AvgProfitProductYear,
     CashflowArticleMapping,
     CashflowDocument,
     CommissionReport,
@@ -810,6 +812,132 @@ class ProfitEntryAdmin(admin.ModelAdmin):
             qs = response.context_data["cl"].queryset
         except (AttributeError, KeyError):
             return response  # e.g. a redirect from an invalid filter
+        response.context_data["profit_totals"] = _profit_totals(qs)
+        return response
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(AvgProfitEntry)
+class AvgProfitEntryAdmin(admin.ModelAdmin):
+    """Materialized **average-cost** profit report (one costed sale line per row), rebuilt
+    by the `compute_avg_cogs` command. Identical to the FIFO report (:class:`ProfitEntry`)
+    but ``cogs`` is the moving (perpetual) weighted-average cost of the sold units. Same
+    grouped report view and filters; no per-product cost-audit (that is FIFO-specific).
+    Read-only.
+    """
+
+    change_list_template = "admin/reports/avgprofitentry/change_list.html"
+    date_hierarchy = "sale_date"
+    list_display = ("sale_date", "sale_number", "code", "product", "counterparty",
+                    "organization", "warehouse", "quantity", "revenue", "cogs",
+                    "profit", "shortfall_qty")
+    list_filter = ("organization", "warehouse", "price_type", "sale_date")
+    search_fields = ("sale_number", "code", "product", "counterparty")
+    ordering = ("-sale_date", "sale_number")
+    readonly_fields = ("sale_number", "sale_date", "code", "product", "counterparty",
+                       "organization", "warehouse", "price_type", "quantity", "revenue",
+                       "cogs", "costed_qty", "shortfall_qty", "profit", "computed_at")
+    show_full_result_count = False
+
+    TITLE = "Отчёт прибыли (средняя себестоимость)"
+
+    def get_urls(self):
+        custom = [
+            path(
+                "report/",
+                self.admin_site.admin_view(self.report_view),
+                name="reports_avgprofit_report",
+            ),
+        ]
+        return custom + super().get_urls()
+
+    def report_view(self, request):
+        """Grouped average-cost profit report (revenue / COGS / profit), on-screen or
+        .xlsx. Same grouping and filters as the FIFO report, reading the average-cost
+        models."""
+        xlsx_ct = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+        group_by = normalize_group_by(request.GET.get("group_by") or "code")
+        product = (request.GET.get("product") or "").strip()
+        all_products = bool(request.GET.get("all_products"))
+        year_raw = (request.GET.get("year") or "").strip()
+        filters = {
+            "date_from": parse_report_date(request.GET.get("date_from")),
+            "date_to": parse_report_date(request.GET.get("date_to")),
+            "year": int(year_raw) if year_raw.isdigit() else "",
+            "organization": (request.GET.get("organization") or "").strip(),
+            "warehouse": (request.GET.get("warehouse") or "").strip(),
+            "price_type": (request.GET.get("price_type") or "").strip(),
+            "product": product,
+        }
+        has_filter = any((
+            filters["date_from"], filters["date_to"], filters["year"],
+            filters["organization"], filters["warehouse"], filters["price_type"],
+        ))
+        should_run = bool(product) or all_products or group_by == "year" or has_filter
+
+        if request.GET.get("format") == "xlsx":
+            if not should_run:
+                return redirect("admin:reports_avgprofit_report")
+            data = build_profit_xlsx(
+                group_by, filters, entry_model=AvgProfitEntry,
+                summary_model=AvgProfitProductYear, title=self.TITLE,
+            )
+            parts = [group_by]
+            if product:
+                parts.append("product")
+            if filters["date_from"]:
+                parts.append(f"from-{filters['date_from']}")
+            if filters["date_to"]:
+                parts.append(f"to-{filters['date_to']}")
+            fname = "profit_avg_" + "_".join(parts) + ".xlsx"
+            response = HttpResponse(data, content_type=xlsx_ct)
+            response["Content-Disposition"] = f'attachment; filename="{fname}"'
+            return response
+
+        rows, totals, meta = [], None, None
+        if should_run:
+            rows, totals, meta = build_profit_rows(
+                group_by, filters, entry_model=AvgProfitEntry,
+                summary_model=AvgProfitProductYear,
+            )
+
+        context = {
+            **self.admin_site.each_context(request),
+            "title": self.TITLE,
+            "opts": self.model._meta,
+            "ran": should_run,
+            "all_products": all_products,
+            "group_by": group_by,
+            "group_by_options": [(key, GROUP_BY[key]["label"]) for key in GROUP_BY_ORDER],
+            "filter_options": filter_options(AvgProfitEntry),
+            "years": summary_years(AvgProfitProductYear),
+            "filters": {
+                "date_from": request.GET.get("date_from") or "",
+                "date_to": request.GET.get("date_to") or "",
+                "year": filters["year"],
+                "organization": filters["organization"],
+                "warehouse": filters["warehouse"],
+                "price_type": filters["price_type"],
+                "product": product,
+            },
+            "rows": rows,
+            "totals": totals,
+            "meta": meta,
+        }
+        return render(request, "admin/reports/avgprofitentry/report.html", context)
+
+    def changelist_view(self, request, extra_context=None):
+        response = super().changelist_view(request, extra_context)
+        try:
+            qs = response.context_data["cl"].queryset
+        except (AttributeError, KeyError):
+            return response
         response.context_data["profit_totals"] = _profit_totals(qs)
         return response
 
