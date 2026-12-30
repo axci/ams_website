@@ -40,7 +40,10 @@ Six areas:
   (:func:`reports.ozon_report.period_cogs_by_code`, reading ``ProfitEntry``), so the Ozon
   report reconciles with «Отчёт прибыли (FIFO)» instead of drawing the oldest lots.
   Account-level rows (без артикула) are excluded from the P&L; a product with no costed
-  profit line surfaces ``shortfall_qty``; re-uploading a period replaces it.
+  profit line surfaces ``shortfall_qty``; re-uploading a period replaces it. A sold набор
+  (bundle) with no cost of its own is costed from its components via an uploaded «состав
+  наборов» (:func:`reports.ozon_report.parse_bundle_workbook`, :class:`reports.models.
+  OzonBundle`).
 """
 from datetime import date
 from decimal import Decimal
@@ -74,6 +77,7 @@ from reports.models import (
     OpeningBalanceLine,
     OzonAccrual,
     OzonAdSpend,
+    OzonBundle,
     OzonReport,
     OzonSaleProfit,
     ProfitEntry,
@@ -96,9 +100,11 @@ from reports.ozon_report import (
     account_level_fees_total,
     ad_spend_by_code,
     compute_report as compute_ozon_report,
+    parse_bundle_workbook,
     parse_ozon_ad_workbook,
     parse_ozon_workbook,
     store_ad_spend,
+    store_bundles,
     store_report as store_ozon_report,
 )
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -820,6 +826,38 @@ def _ozon_ad_xlsx_bytes(spend_rows, title="Период: 01.12.2026 - 27.12.2026
     return stream.getvalue()
 
 
+# Bundle composition «состав наборов»: a 1С grouping export — header + sub-header, then a
+# bundle-header row («Это набор»=«Да»/«Нет») followed by its component rows (qty in col 3).
+BUNDLE_HEADER = ["Набор", "Набор.Код", "Набор.Это набор", "Количество"]
+BUNDLE_SUBHEADER = ["Номенклатура", "Номенклатура.Код"]
+
+
+def _bundle_xlsx_bytes(groups):
+    """groups: list of (bundle_code, bundle_name, flag, [(comp_code, comp_name, qty), …]).
+    flag is «Да» (active set) or «Нет» (deprecated — dropped by the parser)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Лист_1"
+    ws.append(BUNDLE_HEADER)
+    ws.append(BUNDLE_SUBHEADER)
+    for bcode, bname, flag, comps in groups:
+        ws.append([bname, bcode, flag])
+        for ccode, cname, qty in comps:
+            ws.append([cname, ccode, None, float(Decimal(qty))])
+    stream = BytesIO()
+    wb.save(stream)
+    return stream.getvalue()
+
+
+def _bundle(bundle_code, components, bundle_product="Набор"):
+    """Store a bundle composition directly. components: list of (component_code, qty)."""
+    for code, qty in components:
+        OzonBundle.objects.create(
+            bundle_code=bundle_code, bundle_product=bundle_product,
+            code=code, product="", quantity=Decimal(qty),
+        )
+
+
 class OzonParseTests(TestCase):
     """The workbook parser: header (name-based), period, rows."""
 
@@ -1122,4 +1160,124 @@ class OzonCogsReconcilesWithProfitReportTests(TestCase):
 
         p = OzonSaleProfit.objects.get(report=report, code=CODE)
         self.assertEqual(p.cogs, Decimal("30.00"))      # 2 × 15.00 (fallback)
+        self.assertEqual(p.shortfall_qty, Decimal("0.000"))
+
+
+class OzonBundleParseTests(TestCase):
+    """Parsing «состав наборов»: active sets kept, «Нет» groups dropped without bleeding,
+    duplicate component lines summed."""
+
+    def test_parse_active_and_skips_deprecated(self):
+        data = _bundle_xlsx_bytes([
+            ("НФ-001", "Набор А", "Да", [("УТ1", "к1", "5")]),
+            ("НФ-002", "Набор Б", "Да", [("УТ2", "к2", "1"), ("УТ3", "к3", "2")]),
+            ("НФ-003", "НЕ ИСПОЛЬЗОВАТЬ", "Нет", [("УТ9", "старое", "4")]),  # deprecated
+            ("НФ-004", "Набор В", "Да", [("УТ4", "к4", "1")]),  # must NOT absorb УТ9
+        ])
+        rows = parse_bundle_workbook(BytesIO(data))
+        bundles = {}
+        for r in rows:
+            bundles.setdefault(r["bundle_code"], []).append((r["code"], r["quantity"]))
+        self.assertEqual(set(bundles), {"НФ-001", "НФ-002", "НФ-004"})  # НФ-003 dropped
+        self.assertEqual(
+            bundles["НФ-002"], [("УТ2", Decimal("1.000")), ("УТ3", Decimal("2.000"))],
+        )
+        self.assertEqual(bundles["НФ-004"], [("УТ4", Decimal("1.000"))])  # not polluted by УТ9
+
+    def test_parse_sums_duplicate_component(self):
+        data = _bundle_xlsx_bytes([
+            ("НФ-001", "Набор", "Да", [("УТ1", "к1", "2"), ("УТ1", "к1", "3")]),
+        ])
+        rows = parse_bundle_workbook(BytesIO(data))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["quantity"], Decimal("5.000"))
+
+    def test_store_bundles_replaces_all(self):
+        store_bundles([{"bundle_code": "НФ-1", "bundle_product": "", "code": "УТ1",
+                        "product": "", "quantity": Decimal("1")}])
+        store_bundles([{"bundle_code": "НФ-2", "bundle_product": "", "code": "УТ2",
+                        "product": "", "quantity": Decimal("1")}])
+        self.assertEqual(OzonBundle.objects.count(), 1)  # full replace, not append
+        self.assertEqual(OzonBundle.objects.get().bundle_code, "НФ-2")
+
+
+class OzonBundleCostTests(TestCase):
+    """A набор with no FIFO cost of its own is costed from its components' unit costs."""
+
+    def _report_with_bundle(self, bundle_code, qty):
+        rows = [_ozon_row("Сумма реализации", bundle_code, qty=qty, amount="900",
+                          product="Набор", sku="555")]
+        period, orows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(rows)))
+        report = store_ozon_report(period, "accruals.xlsx", orows)
+        compute_ozon_report(report)
+        return report
+
+    def test_single_component_bundle(self):
+        _profit_entry(CODE, date(2026, 12, 5), qty="5", cogs="50.00")  # component unit 10.00
+        _bundle("НФ-00000628", [(CODE, "5")])                          # 1 набор = 5 × CODE → 50.00
+        report = self._report_with_bundle("НФ-00000628", "2")
+        p = OzonSaleProfit.objects.get(report=report, code="НФ-00000628")
+        self.assertEqual(p.units, Decimal("2.000"))
+        self.assertEqual(p.cogs, Decimal("100.00"))          # 2 × (5 × 10.00)
+        self.assertEqual(p.shortfall_qty, Decimal("0.000"))
+
+    def test_multi_component_bundle(self):
+        _profit_entry(CODE, date(2026, 12, 5), qty="5", cogs="50.00")   # unit 10.00
+        _profit_entry(CODE2, date(2026, 12, 6), qty="2", cogs="30.00")  # unit 15.00
+        _bundle("НФ-0013384", [(CODE, "1"), (CODE2, "1")])              # unit 10 + 15 = 25.00
+        report = self._report_with_bundle("НФ-0013384", "3")
+        p = OzonSaleProfit.objects.get(report=report, code="НФ-0013384")
+        self.assertEqual(p.cogs, Decimal("75.00"))           # 3 × 25.00
+        self.assertEqual(p.shortfall_qty, Decimal("0.000"))
+
+    def test_missing_component_cost_is_shortfall(self):
+        # Only CODE is costed; CODE2 has no profit line → the bundle cannot be fully costed.
+        _profit_entry(CODE, date(2026, 12, 5), qty="5", cogs="50.00")
+        _bundle("НФ-0013384", [(CODE, "1"), (CODE2, "1")])
+        report = self._report_with_bundle("НФ-0013384", "3")
+        p = OzonSaleProfit.objects.get(report=report, code="НФ-0013384")
+        self.assertEqual(p.cogs, Decimal("0.00"))            # all-or-nothing, not partial
+        self.assertEqual(p.shortfall_qty, Decimal("3.000"))
+
+    def test_fractional_component_quantity(self):
+        _profit_entry(CODE, date(2026, 12, 5), qty="100", cogs="1000.00")  # unit 10.00
+        _bundle("НФ-00000260", [(CODE, "18.86")])                          # unit 188.60
+        report = self._report_with_bundle("НФ-00000260", "1")
+        p = OzonSaleProfit.objects.get(report=report, code="НФ-00000260")
+        self.assertEqual(p.cogs, Decimal("188.60"))          # 1 × 18.86 × 10.00
+        self.assertEqual(p.shortfall_qty, Decimal("0.000"))
+
+
+class OzonBundleAdminUploadTests(TestCase):
+    """Uploading «состав наборов» alone stores it globally and recomputes every report."""
+
+    def setUp(self):
+        user = get_user_model().objects.create_superuser("ozb", "ozb@example.com", "pw")
+        self.client = Client()
+        self.client.force_login(user)
+
+    def test_bundle_only_upload_recomputes_existing_report(self):
+        # A report where the bundle shows «без себестоимости» before the composition is known.
+        _profit_entry(CODE, date(2026, 12, 5), qty="5", cogs="50.00")  # component unit 10.00
+        rows = [_ozon_row("Сумма реализации", "НФ-00000628", qty="2", amount="900",
+                          product="Набор", sku="555")]
+        period, orows = parse_ozon_workbook(BytesIO(_ozon_xlsx_bytes(rows)))
+        report = store_ozon_report(period, "accruals.xlsx", orows)
+        compute_ozon_report(report)
+        self.assertEqual(
+            OzonSaleProfit.objects.get(report=report, code="НФ-00000628").shortfall_qty,
+            Decimal("2.000"),
+        )
+
+        bundle = SimpleUploadedFile("bundles.xlsx", _bundle_xlsx_bytes([
+            ("НФ-00000628", "Набор", "Да", [(CODE, "масло", "5")]),
+        ]))
+        resp = self.client.post(reverse("admin:reports_ozon_upload"), {"bundle_file": bundle})
+        self.assertEqual(resp.status_code, 302)
+        # No single period to open → back to the change list.
+        self.assertEqual(resp.url, reverse("admin:reports_ozonreport_changelist"))
+        self.assertEqual(OzonBundle.objects.count(), 1)
+
+        p = OzonSaleProfit.objects.get(report=report, code="НФ-00000628")
+        self.assertEqual(p.cogs, Decimal("100.00"))          # now costed from components
         self.assertEqual(p.shortfall_qty, Decimal("0.000"))

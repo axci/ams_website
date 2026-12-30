@@ -1257,10 +1257,11 @@ class OzonSaleProfit(models.Model):
     always sum back to it. All but ``advertising`` come from the accruals file (``other``
     is the residual of those); ``advertising`` is the per-SKU «Оплата за клик» spend from
     the separately-uploaded «Аналитика продвижения» (:class:`OzonAdSpend`), attributed to
-    this product by SKU (0 until that file is uploaded). ``cogs`` is the FIFO landed cost
-    of ``units`` drawn from the product's lots; ``shortfall_qty`` is the quantity that had
-    no lot (cost missing, surfaced not invented). Rebuilt whenever the report is
-    (re)computed."""
+    this product by SKU (0 until that file is uploaded). ``cogs`` values ``units`` at the
+    profit report's own FIFO unit cost for the period (so this report reconciles with
+    «Отчёт прибыли (FIFO)»); a bundle («набор», :class:`OzonBundle`) that has no cost of its
+    own is costed from its components. ``shortfall_qty`` is the quantity with no cost basis
+    in the books (surfaced, not invented). Rebuilt whenever the report is (re)computed."""
 
     report = models.ForeignKey(
         OzonReport, on_delete=models.CASCADE, related_name="profits", verbose_name="отчёт",
@@ -1322,3 +1323,37 @@ class OzonAdSpend(models.Model):
 
     def __str__(self):
         return f"{self.sku}: {self.spend}"
+
+
+class OzonBundle(models.Model):
+    """Composition of an Ozon set/bundle («набор») — one row per component. A bundle code
+    (``bundle_code``, the «Набор.Код» of the «состав наборов» export, e.g. НФ-00000628) is a
+    1С nomenclature item that is never stocked in its own right: only its components carry
+    FIFO lots, so the bundle has no profit-report cost and otherwise shows «без
+    себестоимости» in the Ozon report. This table lets ``compute_report`` cost such a bundle
+    as Σ ``quantity`` × the component's own period unit cost.
+
+    Standing master data, NOT tied to an :class:`OzonReport` (composition is period-
+    independent and survives re-uploading an accruals period); replaced wholesale on upload.
+    Deprecated sets («Это набор» = «Нет», often named «НЕ ИСПОЛЬЗОВАТЬ…») are dropped at parse
+    time, so only active sets are stored."""
+
+    bundle_code = models.CharField("код набора", max_length=64, db_index=True)
+    bundle_product = models.CharField("набор", max_length=255, blank=True, default="")
+    code = models.CharField("код компонента", max_length=64, db_index=True)
+    product = models.CharField("компонент", max_length=255, blank=True, default="")
+    quantity = models.DecimalField("количество в наборе", max_digits=15, decimal_places=3, default=0)
+    uploaded_at = models.DateTimeField("загружено", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "состав набора Ozon"
+        verbose_name_plural = "Составы наборов Ozon"
+        ordering = ["bundle_code", "code"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["bundle_code", "code"], name="uniq_ozon_bundle_component",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.bundle_code} ⊃ {self.code} ×{self.quantity}"

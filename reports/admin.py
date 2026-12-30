@@ -34,9 +34,11 @@ from .addexpense_cogs_report import summary_years as addexpense_cogs_years
 from .ozon_report import (
     build_ozon_xlsx,
     compute_report as compute_ozon_report,
+    parse_bundle_workbook,
     parse_ozon_ad_workbook,
     parse_ozon_workbook,
     store_ad_spend,
+    store_bundles,
     store_report as store_ozon_report,
 )
 from .ozon_report import build_rows as build_ozon_rows
@@ -55,6 +57,7 @@ from .models import (
     OpeningBalanceLine,
     OzonAccrual,
     OzonAdSpend,
+    OzonBundle,
     OzonReport,
     OzonSaleProfit,
     ProfitEntry,
@@ -1061,10 +1064,17 @@ class OzonUploadForm(forms.Form):
         help_text="Необязательно. Распределяет рекламу («Оплата за клик») по товарам по SKU; "
                   "сопоставляется с отчётом по начислениям за тот же период.",
     )
+    bundle_file = forms.FileField(
+        label="Состав наборов (.xlsx)",
+        required=False,
+        help_text="Необязательно. Из каких товаров состоят наборы — чтобы считать "
+                  "себестоимость набора по компонентам. Общие данные (не привязаны к периоду); "
+                  "загрузка заменяет весь список и пересчитывает все отчёты Ozon.",
+    )
 
     def clean(self):
         cleaned = super().clean()
-        if not cleaned.get("accruals_file") and not cleaned.get("ad_file"):
+        if not any(cleaned.get(k) for k in ("accruals_file", "ad_file", "bundle_file")):
             raise forms.ValidationError("Загрузите хотя бы один файл.")
         return cleaned
 
@@ -1124,7 +1134,9 @@ class OzonReportAdmin(admin.ModelAdmin):
                     )
                 else:
                     self.message_user(request, msg, level=messages.SUCCESS)
-                    return redirect("admin:reports_ozon_report", report_id=report.pk)
+                    if report is not None:
+                        return redirect("admin:reports_ozon_report", report_id=report.pk)
+                    return redirect("admin:reports_ozonreport_changelist")
         else:
             form = OzonUploadForm()
         context = {
@@ -1137,10 +1149,14 @@ class OzonReportAdmin(admin.ModelAdmin):
 
     def _handle_upload(self, cleaned):
         """Store whichever files were given (accruals creates/replaces the period;
-        advertising attaches to the period's report, matched by period), then recompute.
-        Returns ``(report, success_message)``."""
+        advertising attaches to the period's report, matched by period; bundle composition
+        is global master data), then recompute. A bundle upload changes COGS for every
+        report, so all reports are recomputed; otherwise only the affected one. Returns
+        ``(report_or_None, success_message)`` — ``report`` is ``None`` for a bundle-only
+        upload (nothing period-specific to open)."""
         accruals = cleaned.get("accruals_file")
         ad = cleaned.get("ad_file")
+        bundles = cleaned.get("bundle_file")
         report = None
         parts = []
         if accruals:
@@ -1168,6 +1184,21 @@ class OzonReportAdmin(admin.ModelAdmin):
                 )
             n_ad = store_ad_spend(report, spend_by_sku, product_by_sku)
             parts.append(f"реклама — {n_ad} SKU")
+        if bundles:
+            brows = parse_bundle_workbook(bundles)
+            n_items = store_bundles(brows)
+            n_bundles = len({r["bundle_code"] for r in brows})
+            parts.append(f"состав наборов — {n_bundles} наборов ({n_items} позиций)")
+
+        # A bundle upload affects every report's COGS → recompute all; otherwise just the
+        # report the accruals/advertising belongs to.
+        if bundles:
+            reports = list(OzonReport.objects.all())
+            for rep in reports:
+                compute_ozon_report(rep)
+            return report, (
+                f"Загружено ({'; '.join(parts)}); пересчитано отчётов: {len(reports)}."
+            )
         n = compute_ozon_report(report)
         return report, f"Загружено ({'; '.join(parts)}); рассчитано {n} товаров."
 
@@ -1245,6 +1276,23 @@ class OzonAdSpendAdmin(admin.ModelAdmin):
     list_filter = ("report",)
     search_fields = ("sku", "product")
     ordering = ("-spend",)
+    show_full_result_count = False
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OzonBundle)
+class OzonBundleAdmin(admin.ModelAdmin):
+    """Read-only drill-down into the stored bundle compositions («состав наборов»), uploaded
+    via «Загрузить отчёт Ozon». One row per (набор, компонент)."""
+
+    list_display = ("bundle_code", "bundle_product", "code", "product", "quantity", "uploaded_at")
+    search_fields = ("bundle_code", "bundle_product", "code", "product")
+    ordering = ("bundle_code", "code")
     show_full_result_count = False
 
     def has_add_permission(self, request):

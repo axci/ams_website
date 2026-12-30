@@ -15,9 +15,12 @@ Pipeline (all here; the admin just calls these):
 ``ozon_net`` per product is Σ of all that code's accruals (revenue minus every Ozon
 fee); COGS is each product's Ozon units valued at the FIFO profit report's own unit
 cost for the period, so this report reconciles with «Отчёт прибыли (FIFO)» (see
-:func:`period_cogs_by_code`); profit = ``ozon_net − cogs``. Account-level charges (no
-Артикул — advertising, subscriptions, …) are stored but excluded from the per-product
-P&L; their total is offered separately (:func:`account_level_fees_total`).
+:func:`period_cogs_by_code`); profit = ``ozon_net − cogs``. A **bundle** («набор») sold on
+Ozon has no FIFO cost of its own, so it is costed from its components via an uploaded
+«состав наборов» (:func:`parse_bundle_workbook` / :func:`store_bundles`, stored as
+:class:`~reports.models.OzonBundle` — standing master data, not per-period). Account-level
+charges (no Артикул — advertising, subscriptions, …) are stored but excluded from the
+per-product P&L; their total is offered separately (:func:`account_level_fees_total`).
 """
 import datetime
 import re
@@ -344,6 +347,117 @@ def ad_spend_by_code(report):
     return by_code, matched, unmatched
 
 
+# --- bundle composition («состав наборов») ----------------------------------
+
+def _bundle_header_cols(header):
+    """``(name_j, code_j, flag_j, qty_j)`` from the «состав наборов» header row, or
+    ``None`` if it is not that header. The export is a 1С grouping: «Набор» / «Набор.Код» /
+    «Набор.Это набор» / «Количество», with component rows reusing the name/code columns."""
+    name_j = code_j = flag_j = qty_j = None
+    for j, cell in enumerate(header):
+        t = str(cell or "").casefold().strip()
+        if not t:
+            continue
+        if code_j is None and t in ("набор.код", "код набора", "код"):
+            code_j = j
+        elif flag_j is None and "это набор" in t:
+            flag_j = j
+        elif qty_j is None and "количество" in t:
+            qty_j = j
+        elif name_j is None and t == "набор":
+            name_j = j
+    if code_j is None or flag_j is None or qty_j is None:
+        return None
+    return (name_j if name_j is not None else 0), code_j, flag_j, qty_j
+
+
+def parse_bundle_workbook(f):
+    """Parse a «состав наборов» .xlsx (bundle compositions). Returns a list of dicts
+    ``{bundle_code, bundle_product, code, product, quantity}`` — one per component line,
+    with duplicate (bundle, component) lines summed. Only active sets («Это набор» = «Да»)
+    are returned; a «Нет» group (a deprecated / non-set item) starts a new group whose lines
+    are discarded, so they never bleed into the previous bundle. Normal (non read-only) mode:
+    these files are small and 1С's stored sheet dimensions are unreliable in read-only."""
+    wb = openpyxl.load_workbook(f, data_only=True)
+    try:
+        for name in wb.sheetnames:
+            ws = wb[name]
+            rows = list(ws.iter_rows(values_only=True))
+            cols = hdr_idx = None
+            for i, raw in enumerate(rows[:10]):
+                if raw is None:
+                    continue
+                cols = _bundle_header_cols(list(raw))
+                if cols is not None:
+                    hdr_idx = i
+                    break
+            if hdr_idx is None:
+                continue
+            name_j, code_j, flag_j, qty_j = cols
+            agg = {}  # (bundle_code, component_code) -> row (quantities summed)
+            cur_code = cur_name = None  # active bundle, or None inside a discarded group
+            for raw in rows[hdr_idx + 1:]:
+                if raw is None:
+                    continue
+                cells = list(raw)
+                nm = str(_get(cells, name_j) or "").strip()
+                code = str(_get(cells, code_j) or "").strip()
+                flag = str(_get(cells, flag_j) or "").strip()
+                if code in ("Набор.Код", "Номенклатура.Код"):
+                    continue  # a header / repeated sub-header row (never a real code)
+                if flag:  # a group header row (the flag is set only on bundle headers)
+                    if flag.casefold() == "да":
+                        cur_code, cur_name = code, nm
+                    else:  # «Нет» — not a set; discard this group's component lines
+                        cur_code = cur_name = None
+                    continue
+                if cur_code is None or not code:
+                    continue
+                qty = _dec(_get(cells, qty_j), "0.001")
+                if qty <= 0:
+                    continue
+                key = (cur_code[:64], code[:64])
+                row = agg.get(key)
+                if row is None:
+                    agg[key] = {
+                        "bundle_code": key[0], "bundle_product": (cur_name or "")[:255],
+                        "code": key[1], "product": nm[:255], "quantity": qty,
+                    }
+                else:
+                    row["quantity"] += qty
+            return list(agg.values())
+    finally:
+        wb.close()
+    raise ValueError(
+        "Не найден лист с составом наборов (ожидаются колонки «Набор.Код», «Это набор», «Количество»)."
+    )
+
+
+def store_bundles(rows):
+    """Replace ALL stored bundle compositions with ``rows`` (standing master data, not
+    tied to a period). Returns the number of component rows stored."""
+    from .models import OzonBundle
+
+    objs = [OzonBundle(**r) for r in rows]
+    with transaction.atomic():
+        OzonBundle.objects.all().delete()
+        OzonBundle.objects.bulk_create(objs, batch_size=2000)
+    return len(objs)
+
+
+def bundle_components(bundle_codes):
+    """``{bundle_code: [(component_code, quantity), …]}`` for the given bundle codes,
+    from the stored composition. Empty when no «состав наборов» has been uploaded."""
+    from .models import OzonBundle
+
+    out = {}
+    for b in OzonBundle.objects.filter(bundle_code__in=list(bundle_codes)).values(
+        "bundle_code", "code", "quantity",
+    ):
+        out.setdefault(b["bundle_code"], []).append((b["code"], b["quantity"]))
+    return out
+
+
 # --- aggregation + FIFO COGS ------------------------------------------------
 
 def _blank_agg(code):
@@ -396,10 +510,16 @@ def period_cogs_by_code(units_by_code, period_from, period_to):
     and so systematically under-stated COGS for any product whose cost had risen.)
 
     Falls back, for a code Ozon sold but 1С booked no *costed* sale of in the period, to
-    that code's most-recent costed unit cost at or before ``period_to``. A code with no
-    costed profit line at all (``compute_cogs`` never gave it a cost — e.g. it predates the
-    opening balances) has no basis in the books, so its whole quantity is returned as
-    ``shortfall_qty`` rather than guessed.
+    that code's most-recent costed unit cost at or before ``period_to``.
+
+    A code with no cost of its own that is a **bundle** («набор», :class:`~reports.models.
+    OzonBundle`) is costed from its components: ``Σ component_qty × component_unit_cost``,
+    using the same per-component period/most-recent unit costs. This is all-or-nothing — a
+    bundle whose components are not *all* costed yields no cost (its quantity becomes
+    ``shortfall_qty``) rather than a misleading partial one.
+
+    A code with no own cost and no (fully-costable) composition has no basis in the books,
+    so its whole quantity is returned as ``shortfall_qty`` rather than guessed.
 
     Requires ``compute_cogs`` to have populated ``ProfitEntry``; ``compute_ozon_profit``
     re-runs this after a cost refresh.
@@ -409,13 +529,19 @@ def period_cogs_by_code(units_by_code, period_from, period_to):
     wanted = {c: q for c, q in units_by_code.items() if q and q > 0}
     if not wanted:
         return {}
-    codes = list(wanted)
+
+    # Bundle compositions for any sold code that is a набор. The component codes also need a
+    # unit cost, so fold them into the set we price below.
+    comps = bundle_components(wanted)
+    need = set(wanted)
+    for lines in comps.values():
+        need.update(c for c, _q in lines)
 
     # Unit cost from the profit report's costed sale lines dated inside the period.
     unit = {}
     for r in (
         ProfitEntry.objects
-        .filter(code__in=codes, sale_date__gte=period_from, sale_date__lte=period_to)
+        .filter(code__in=need, sale_date__gte=period_from, sale_date__lte=period_to)
         .values("code").annotate(c=Sum("cogs"), q=Sum("costed_qty"))
     ):
         if r["q"] and r["q"] > 0:
@@ -423,7 +549,7 @@ def period_cogs_by_code(units_by_code, period_from, period_to):
 
     # Fallback for codes with no costed in-period sale: the most-recent costed day's unit
     # cost at/under period_to (grouped per day, ordered ascending → last write per code wins).
-    missing = [c for c in codes if c not in unit]
+    missing = [c for c in need if c not in unit]
     if missing:
         for r in (
             ProfitEntry.objects
@@ -434,13 +560,19 @@ def period_cogs_by_code(units_by_code, period_from, period_to):
             if r["q"] and r["q"] > 0:
                 unit[r["code"]] = r["c"] / r["q"]
 
+    cents = Decimal("0.01")
     out = {}
     for code, qty in wanted.items():
         u = unit.get(code)
-        if u is None:
-            out[code] = (Decimal("0.00"), qty)  # no FIFO cost in the books → shortfall
-        else:
-            out[code] = ((u * qty).quantize(Decimal("0.01"), ROUND_HALF_UP), Decimal("0"))
+        if u is not None:  # the code has its own FIFO cost
+            out[code] = ((u * qty).quantize(cents, ROUND_HALF_UP), Decimal("0"))
+            continue
+        lines = comps.get(code)
+        if lines and all(cc in unit for cc, _q in lines):  # bundle, every component costed
+            bundle_unit = sum((cq * unit[cc] for cc, cq in lines), Decimal("0"))
+            out[code] = ((bundle_unit * qty).quantize(cents, ROUND_HALF_UP), Decimal("0"))
+            continue
+        out[code] = (Decimal("0.00"), qty)  # no own cost, not a (fully-costable) bundle
     return out
 
 
